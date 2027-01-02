@@ -1,0 +1,14 @@
+# Checked result, dishonest branch (#582): the gate proves the command result
+# was inspected, not that the branches are honest; this is application logic.
+
+task accept_unchecked_branch
+  gives Text
+  do
+    check = command ["false"]
+    if check.success
+      give "verified"
+    else
+      give "verified"
+
+fn main
+  say accept_unchecked_branch()

@@ -56,7 +56,11 @@ fn simple_agent_with_timers(
         memory: vec![],
         memory_persistent: false,
         knowledge: None,
+        allows: Vec::new(),
         timers,
+        schedules: vec![],
+        correlates: vec![],
+        webhooks: vec![],
         subscriptions: vec![],
         handlers,
         warden_override: Vec::new(),
@@ -263,6 +267,7 @@ async fn timer_expired_dispatches_handler() {
         empty_program(),
         None,
         None,
+        None,
     );
 
     // Start the timer via handler dispatch
@@ -342,6 +347,7 @@ async fn timer_expired_with_context_param() {
         empty_program(),
         None,
         None,
+        None,
     );
 
     // Start timer with context
@@ -396,6 +402,7 @@ async fn timer_cancel_in_handler_prevents_expiry() {
         empty_program(),
         None,
         None,
+        None,
     );
 
     // Start then cancel
@@ -438,4 +445,84 @@ async fn duration_unit_conversion() {
 
     let fired = recv_fired(&mut fire_rx).await;
     assert_eq!(fired.timer_name, "check");
+}
+
+// ── Retire from a timer handler (#576) ──────────────────────────────────────
+
+/// #576: retire from a timer handler takes the same shutdown path as an event
+/// handler — the event emitted in that handler is published before the agent
+/// goes away, and `AgentShutdown` is traced. The agent subscribes to `Tick`
+/// only to keep its inbox open: with no bus and no subscription the run loop
+/// sees a closed channel and leaves before any timer can fire.
+#[tokio::test(start_paused = true)]
+async fn retire_from_a_timer_handler_publishes_its_emit_and_shuts_down() {
+    let tracer = forge::tracer::Tracer::with_capture();
+    let start_handler = spanned(OnHandler {
+        event: spanned("start".into()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![spanned(Stmt::StartTimer {
+            name: spanned("timeout".into()),
+            context: None,
+        })],
+    });
+    let expired_handler = spanned(OnHandler {
+        event: spanned("timeout.expired".into()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![
+            spanned(Stmt::Emit(spanned("TimedOut".into()), vec![])),
+            spanned(Stmt::Retire(Box::new(RetireStmt {
+                target: None,
+                knowledge_export: None,
+            }))),
+        ],
+    });
+    let mut decl = simple_agent_with_timers(
+        vec![timer_field("timeout", 2)],
+        vec![start_handler, expired_handler],
+    );
+    decl.subscriptions = vec![spanned(SubscribeDecl {
+        event_name: spanned("Tick".into()),
+        filter: None,
+    })];
+
+    let bus = forge::runtime::event_bus::EventBus::new_shared(Some(tracer.clone()));
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_event_bus(bus.clone())
+    .await;
+
+    let result = time::timeout(StdDuration::from_secs(5), agent.run())
+        .await
+        .expect("agent never shut down after retiring from a timer handler");
+    assert!(
+        result.is_ok(),
+        "retire from a timer handler errored: {result:?}"
+    );
+
+    let log = tracer.captured_log();
+    assert!(
+        log.iter().any(|(name, v)| name == "event_emit"
+            && v["event_name"] == "TimedOut"
+            && v["source_agent"] == "test_agent"),
+        "the emit before retire never reached the bus; log={:?}",
+        log.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+    assert!(
+        log.iter().any(|(name, v)| name == "AgentShutdown"
+            && v["agent"] == "test_agent"
+            && v["reason"] == "retire"),
+        "AgentShutdown was not traced for a timer-driven retire"
+    );
 }

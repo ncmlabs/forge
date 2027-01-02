@@ -1,0 +1,42 @@
+# One question per run: CONF_KIND selects reason or classify, CONF_INPUT is the
+# question/input text. The run script replaces the label placeholder in
+# ask_classify with the question's fixed label list before running this program.
+use
+  env.get
+  llm.reason
+  llm.classify
+
+task ask_reason
+  needs prompt: Text
+  gives Text
+  do
+    result = reason prompt
+    when result.sure -> give result
+    when result.unsure -> give result
+    else -> give result
+
+task ask_classify
+  needs input: Text
+  gives Text
+  do
+    result = classify input into ["__LABELS__"]
+    when result.sure -> give result
+    when result.unsure -> give result
+    else -> give result
+
+task ask
+  needs kind: Text, text: Text
+  gives Text
+  do
+    if kind == "classify"
+      answer = ask_classify(text)
+      give answer
+    else
+      answer = ask_reason(text)
+      give answer
+
+fn main
+  kind = env.get("CONF_KIND", "reason")
+  text = env.get("CONF_INPUT", "What is 2 + 2?")
+  answer = ask(kind, text)
+  say answer

@@ -5,9 +5,22 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     BoundaryKind, Expr, FieldDef, FindKind, LearnSource, Program, Spanned, SpawnOption, Stmt,
-    TaskBody, TemplatePart, TopLevel, TypeName,
+    TemplatePart, TopLevel, TypeName,
 };
 use crate::diagnostic::Diagnostic;
+
+use super::{for_each_stmt_body, StatementBody};
+
+/// Built-in capability namespaces that are always valid and should not be
+/// treated as undefined variables or cross-boundary references.
+const BUILTIN_NAMESPACES: &[&str] = &[
+    "file", "web", "data", "llm", "env", "config", "text", "proc", "skill", "pool", "command",
+    "timer", "clock",
+];
+
+fn is_builtin_namespace(name: &str) -> bool {
+    BUILTIN_NAMESPACES.contains(&name)
+}
 
 // ── Public API ─────────────────────────────────────────────
 
@@ -68,6 +81,7 @@ fn check_endpoint_placement(
             };
             diagnostics.push(
                 Diagnostic::error(
+                    "E050",
                     file,
                     format!(
                         "endpoint `{}` is not allowed in {} boundary",
@@ -208,6 +222,7 @@ fn check_fields_serializable(
                     };
                     diagnostics.push(
                         Diagnostic::error(
+                            "E051",
                             file,
                             format!(
                                 "shared type `{}` contains non-serializable field `{}`",
@@ -238,45 +253,21 @@ fn check_cross_boundary_refs(
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    for_each_stmt_body(program, |body| match body {
+        StatementBody::TaskIs(_, expr) => {
+            check_refs_in_expr(expr, boundary, registry, file, diagnostics);
+        }
+        _ => {
+            check_refs_in_stmts(body.stmts(), boundary, registry, file, diagnostics);
+        }
+    });
     for item in &program.items {
-        match &item.node {
-            TopLevel::Task(d) => match &d.body.node {
-                TaskBody::Do(stmts) => {
-                    check_refs_in_stmts(stmts, boundary, registry, file, diagnostics);
-                }
-                TaskBody::Is(expr) => {
-                    check_refs_in_expr(expr, boundary, registry, file, diagnostics);
-                }
-            },
-            TopLevel::Pure(d) => {
-                check_refs_in_stmts(&d.body, boundary, registry, file, diagnostics);
-            }
-            TopLevel::Flow(d) => {
-                for stage in &d.stages {
-                    check_refs_in_stmts(&stage.node.body, boundary, registry, file, diagnostics);
+        if let TopLevel::States(d) = &item.node {
+            for transition in &d.transitions {
+                if let Some(condition) = &transition.node.condition {
+                    check_refs_in_expr(condition, boundary, registry, file, diagnostics);
                 }
             }
-            TopLevel::Agent(d) => {
-                for handler in &d.handlers {
-                    check_refs_in_stmts(&handler.node.body, boundary, registry, file, diagnostics);
-                }
-            }
-            TopLevel::Endpoint(d) => {
-                check_refs_in_stmts(&d.body, boundary, registry, file, diagnostics);
-            }
-            TopLevel::FnMain(d) => {
-                check_refs_in_stmts(&d.body, boundary, registry, file, diagnostics);
-            }
-            // No walkable bodies for these declarations
-            TopLevel::Use(_)
-            | TopLevel::Pool(_)
-            | TopLevel::Warden(_)
-            | TopLevel::Event(_)
-            | TopLevel::States(_)
-            | TopLevel::TypeDef(_)
-            | TopLevel::Contract(_)
-            | TopLevel::System(_)
-            | TopLevel::Import(_) => {}
         }
     }
 }
@@ -311,6 +302,18 @@ fn check_refs_in_stmt(
             }
         }
         Stmt::Emit(name, args) => {
+            if boundary == BoundaryKind::Client {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "E052",
+                        file,
+                        format!("emit `{}` is not allowed in client boundary", name.node),
+                        name.span.start..name.span.end,
+                        "the event bus is a server-runtime construct; a one-shot client has no bus to emit onto",
+                    )
+                    .with_help("call a server endpoint (via web.post) that emits the event server-side"),
+                );
+            }
             check_name_ref(
                 &name.node,
                 name.span.start,
@@ -396,15 +399,31 @@ fn check_refs_in_stmt(
             }
         }
         Stmt::Spawn(s) => {
+            if boundary == BoundaryKind::Client {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "E053",
+                        file,
+                        format!("spawn `{}` is not allowed in client boundary", s.template.node),
+                        s.template.span.start..s.template.span.end,
+                        "spawn requires a supervising runtime that outlives a single request; a client is a one-shot process",
+                    )
+                    .with_help("call a server endpoint that performs the spawn, or move this code to `#! boundary: server`"),
+                );
+            }
             if let Some(ref alias) = s.alias {
                 check_refs_in_expr(alias, boundary, registry, file, diagnostics);
             }
             for opt in &s.options {
                 match &opt.node {
-                    SpawnOption::ConfidenceCap(expr) | SpawnOption::MemoryInit(_, expr) => {
+                    SpawnOption::ConfidenceCap(expr)
+                    | SpawnOption::MemoryInit(_, expr)
+                    | SpawnOption::KnowledgeFilter(expr) => {
                         check_refs_in_expr(expr, boundary, registry, file, diagnostics);
                     }
-                    SpawnOption::KnowledgeFilter(_) => {}
+                    SpawnOption::Isolate(iso) => {
+                        check_refs_in_expr(&iso.branch, boundary, registry, file, diagnostics);
+                    }
                 }
             }
         }
@@ -473,8 +492,52 @@ fn check_refs_in_expr(
                 check_refs_in_expr(&arg.node.value, boundary, registry, file, diagnostics);
             }
         }
-        Expr::Reason(inner) | Expr::Recall(inner) | Expr::Exec(inner) => {
+        Expr::Reason(reason) => {
+            check_refs_in_expr(&reason.prompt, boundary, registry, file, diagnostics);
+        }
+        Expr::Recall(inner) | Expr::Exec(inner) => {
             check_refs_in_expr(inner, boundary, registry, file, diagnostics);
+        }
+        Expr::Command(cmd_expr) => {
+            check_refs_in_expr(&cmd_expr.cmd, boundary, registry, file, diagnostics);
+            if let Some(ref dir) = cmd_expr.working_dir {
+                check_refs_in_expr(dir, boundary, registry, file, diagnostics);
+            }
+            if let Some(ref entries) = cmd_expr.env {
+                for entry in entries {
+                    check_refs_in_expr(&entry.node.value, boundary, registry, file, diagnostics);
+                }
+            }
+        }
+        Expr::CommandMethod(_, args) | Expr::SessionMethod(_, args) => {
+            for arg in args {
+                check_refs_in_expr(&arg.node.value, boundary, registry, file, diagnostics);
+            }
+        }
+        Expr::Session(session_expr) => {
+            check_refs_in_expr(&session_expr.name, boundary, registry, file, diagnostics);
+            if let Some(ref agent) = session_expr.agent {
+                check_refs_in_expr(agent, boundary, registry, file, diagnostics);
+            }
+            if let Some(ref prompt) = session_expr.prompt {
+                check_refs_in_expr(prompt, boundary, registry, file, diagnostics);
+            }
+            if let Some(ref tools) = session_expr.tools {
+                check_refs_in_expr(tools, boundary, registry, file, diagnostics);
+            }
+            if let Some(ref budget) = session_expr.budget {
+                check_refs_in_expr(budget, boundary, registry, file, diagnostics);
+            }
+            if let Some(ref hook) = session_expr.on_progress {
+                for arg in &hook.node.args {
+                    check_refs_in_expr(&arg.node.value, boundary, registry, file, diagnostics);
+                }
+            }
+            if let Some(ref hook) = session_expr.on_complete {
+                for arg in &hook.node.args {
+                    check_refs_in_expr(&arg.node.value, boundary, registry, file, diagnostics);
+                }
+            }
         }
         Expr::Search(inner) => {
             if boundary != BoundaryKind::Server {
@@ -485,6 +548,7 @@ fn check_refs_in_expr(
                 };
                 diagnostics.push(
                     Diagnostic::error(
+                        "E054",
                         file,
                         format!("search is not allowed in {} boundary", boundary_name),
                         expr.span.start..expr.span.end,
@@ -507,7 +571,12 @@ fn check_refs_in_expr(
                 check_refs_in_expr(p, boundary, registry, file, diagnostics);
             }
         }
-        Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
+        Expr::BinOp(..) => {
+            crate::ast::walk_binop_operands(expr, &mut |child| {
+                check_refs_in_expr(child, boundary, registry, file, diagnostics);
+            });
+        }
+        Expr::Index(a, b) => {
             check_refs_in_expr(a, boundary, registry, file, diagnostics);
             check_refs_in_expr(b, boundary, registry, file, diagnostics);
         }
@@ -515,10 +584,53 @@ fn check_refs_in_expr(
             check_refs_in_expr(a, boundary, registry, file, diagnostics);
         }
         Expr::MethodCall(inner, method, args) => {
-            // Boundary enforcement: web.fetch and web.post are server-only
             if let Expr::Ident(ref ns) = inner.node {
+                // web.fetch / web.post: allowed in server AND client (HTTP egress is a
+                // legitimate client capability); rejected in shared (shared is types/pure).
                 if ns == "web"
                     && (method.node == "fetch" || method.node == "post")
+                    && boundary == BoundaryKind::Shared
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "E055",
+                            file,
+                            format!("web.{}() is not allowed in shared boundary", method.node),
+                            inner.span.start..method.span.end,
+                            format!(
+                                "web.{}() makes HTTP requests and must live in server or client boundary files",
+                                method.node
+                            ),
+                        )
+                        .with_help("move this code to a file with `#! boundary: server` or `#! boundary: client`"),
+                    );
+                }
+                // data.store / data.get: durable storage is a server-lifecycle concept
+                // and is not available in a one-shot client process.
+                if ns == "data"
+                    && (method.node == "store"
+                        || method.node == "get"
+                        || method.node == "list"
+                        || method.node == "delete")
+                    && boundary == BoundaryKind::Client
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "E056",
+                            file,
+                            format!("data.{}() is not allowed in client boundary", method.node),
+                            inner.span.start..method.span.end,
+                            "durable storage is a server capability; a client has no storage runtime",
+                        )
+                        .with_help("call a server endpoint that reads or writes the data, or move this code to `#! boundary: server`"),
+                    );
+                }
+                // file.read / file.write: filesystem access is server-only.
+                // Clients and shared-boundary code touching arbitrary paths
+                // is a footgun (data exfiltration, ambient capability
+                // escape). #380 (read), #438 (write).
+                if ns == "file"
+                    && (method.node == "read" || method.node == "write")
                     && boundary != BoundaryKind::Server
                 {
                     let boundary_name = match boundary {
@@ -528,22 +640,25 @@ fn check_refs_in_expr(
                     };
                     diagnostics.push(
                         Diagnostic::error(
+                            "E057",
                             file,
                             format!(
-                                "web.{}() is not allowed in {} boundary",
+                                "file.{}() is not allowed in {} boundary",
                                 method.node, boundary_name
                             ),
                             inner.span.start..method.span.end,
-                            format!(
-                                "web.{}() can only be used in server boundary files",
-                                method.node
-                            ),
+                            "file I/O touches the host filesystem and must live in server boundary files",
                         )
-                        .with_help("move this code to a file with `#! boundary: server`"),
+                        .with_help("move this code to a file with `#! boundary: server`, or surface the file contents via a server endpoint"),
                     );
                 }
             }
-            check_refs_in_expr(inner, boundary, registry, file, diagnostics);
+            // The `knowledge` receiver of a knowledge capability call
+            // (including `knowledge.supersede`) is a capability namespace, not
+            // a symbol reference; its arguments are still walked below.
+            if expr.node.knowledge_call().is_none() {
+                check_refs_in_expr(inner, boundary, registry, file, diagnostics);
+            }
             for arg in args {
                 check_refs_in_expr(&arg.node.value, boundary, registry, file, diagnostics);
             }
@@ -582,10 +697,17 @@ fn check_name_ref(
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    // Skip check for built-in capability namespaces - they are always valid
+    // and should not be treated as undefined variables or cross-boundary refs.
+    if is_builtin_namespace(name) {
+        return;
+    }
+
     match file_boundary {
         BoundaryKind::Client => {
             if registry.server_symbols.contains(name) {
                 diagnostics.push(Diagnostic::error(
+                    "E058",
                     file,
                     format!("client code references server-only symbol `{}`", name),
                     span_start..span_end,
@@ -596,6 +718,7 @@ fn check_name_ref(
         BoundaryKind::Server => {
             if registry.client_symbols.contains(name) {
                 diagnostics.push(Diagnostic::error(
+                    "E059",
                     file,
                     format!("server code references client-only symbol `{}`", name),
                     span_start..span_end,
@@ -606,6 +729,7 @@ fn check_name_ref(
         BoundaryKind::Shared => {
             if registry.server_symbols.contains(name) {
                 diagnostics.push(Diagnostic::error(
+                    "E060",
                     file,
                     format!("shared code references server-only symbol `{}`", name),
                     span_start..span_end,
@@ -613,6 +737,7 @@ fn check_name_ref(
                 ));
             } else if registry.client_symbols.contains(name) {
                 diagnostics.push(Diagnostic::error(
+                    "E061",
                     file,
                     format!("shared code references client-only symbol `{}`", name),
                     span_start..span_end,

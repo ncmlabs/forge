@@ -1,7 +1,8 @@
 // FORGE wiki end-to-end acceptance tests — issue #65
 // Comprehensive test suite for the wiki example using mock provider.
 // Zero API calls for mock tests: FORGE_MOCK=1 cargo test wiki_
-// Real-API tests gated on ANTHROPIC_API_KEY: cargo test wiki_real_
+// Real-API tests require explicit opt-in (#288):
+//   FORGE_LLM_LIVE=1 ANTHROPIC_API_KEY=sk-... cargo test wiki_real_
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,10 +33,10 @@ fn parse_file(path: &str) -> Program {
 }
 
 fn load_wiki_program() -> Program {
-    let server_src =
-        std::fs::read_to_string("examples/wiki/server.forge").expect("could not read server.forge");
-    let shared_src =
-        std::fs::read_to_string("examples/wiki/shared.forge").expect("could not read shared.forge");
+    let server_src = std::fs::read_to_string("tests/fixtures/wiki/server.forge")
+        .expect("could not read server.forge");
+    let shared_src = std::fs::read_to_string("tests/fixtures/wiki/shared.forge")
+        .expect("could not read shared.forge");
 
     let server_prog = forge::parser::parse(&server_src).expect("parse server.forge failed");
     let shared_prog = forge::parser::parse(&shared_src).expect("parse shared.forge failed");
@@ -59,7 +60,10 @@ fn load_wiki_program() -> Program {
 }
 
 fn check_wiki_files() -> Vec<Diagnostic> {
-    let paths = ["examples/wiki/server.forge", "examples/wiki/shared.forge"];
+    let paths = [
+        "tests/fixtures/wiki/server.forge",
+        "tests/fixtures/wiki/shared.forge",
+    ];
     let programs: Vec<(Program, String)> = paths
         .iter()
         .map(|p| {
@@ -146,7 +150,7 @@ fn text_param(key: &str, val: &str) -> (String, ConfidentValue) {
 
 /// Seed wiki content/ directory into storage, replicating the CLI logic.
 fn seed_wiki_content(storage: &ForgeStorage) {
-    let content_dir = Path::new("examples/wiki/content");
+    let content_dir = Path::new("tests/fixtures/wiki/content");
     seed_content_recursive(content_dir, storage);
 }
 
@@ -241,59 +245,14 @@ async fn spawn_wiki_server() -> (String, tempfile::TempDir) {
     (format!("http://127.0.0.1:{port}"), tmp)
 }
 
-/// Spawn a wiki server with static file serving configured.
-async fn spawn_wiki_server_with_static() -> (String, tempfile::TempDir) {
-    use forge::config::{ServerConfig, StaticConfig};
-
-    let program = load_wiki_program();
-    let (tmp, storage) = temp_wiki_storage();
-
-    let static_dir = std::env::current_dir()
-        .unwrap()
-        .join("examples/wiki/static");
-
-    let server_config = ServerConfig {
-        host: None,
-        port: None,
-        cors_origins: None,
-        webhook_secrets: None,
-        static_files: Some(StaticConfig {
-            root: Some(static_dir.to_str().unwrap().to_string()),
-            prefix: Some("/static".to_string()),
-        }),
-    };
-
-    let config = forge::config::ForgeConfig::default_mock_config();
-    let executor = TaskExecutor::new(program, wiki_mock_registry(), None)
-        .with_storage(storage)
-        .with_config(config);
-
-    let server = forge::runtime::http_server::ForgeServer::new(executor, Some(&server_config));
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind failed");
-    let port = listener.local_addr().unwrap().port();
-
-    tokio::spawn(async move {
-        server
-            .run_on_listener(listener)
-            .await
-            .expect("server failed");
-    });
-
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    (format!("http://127.0.0.1:{port}"), tmp)
-}
-
 // ═══════════════════════════════════════════════════════════════════
 // Category 1: Checker / Parse Validation
 // ═══════════════════════════════════════════════════════════════════
 
 #[test]
 fn wiki_server_parses_clean() {
-    let _program = parse_file("examples/wiki/server.forge");
-    let _shared = parse_file("examples/wiki/shared.forge");
+    let _program = parse_file("tests/fixtures/wiki/server.forge");
+    let _shared = parse_file("tests/fixtures/wiki/shared.forge");
 }
 
 #[test]
@@ -332,6 +291,7 @@ async fn wiki_page_create() {
         None,
         program,
         Some(storage.clone()),
+        None,
         None,
     );
 
@@ -374,6 +334,7 @@ async fn wiki_page_update() {
         None,
         program,
         Some(storage.clone()),
+        None,
         None,
     );
 
@@ -420,6 +381,7 @@ async fn wiki_page_publish() {
         None,
         program,
         Some(storage.clone()),
+        None,
         None,
     );
 
@@ -482,6 +444,7 @@ async fn wiki_page_archive() {
         program,
         Some(storage.clone()),
         None,
+        None,
     );
 
     // Create → review → publish → archive
@@ -529,6 +492,7 @@ async fn wiki_page_restore() {
         None,
         program,
         Some(storage.clone()),
+        None,
         None,
     );
 
@@ -602,6 +566,7 @@ async fn wiki_page_empty_slug_rejected() {
         None,
         program,
         Some(storage.clone()),
+        None,
         None,
     );
 
@@ -711,25 +676,6 @@ async fn wiki_http_api_search() {
 }
 
 #[tokio::test]
-async fn wiki_http_static_css() {
-    let (base, _tmp) = spawn_wiki_server_with_static().await;
-    let resp = reqwest::get(format!("{base}/static/css/style.css"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .map(|v| v.to_str().unwrap_or(""))
-        .unwrap_or("");
-    assert!(
-        content_type.contains("text/css"),
-        "should serve CSS with correct MIME type, got: {}",
-        content_type
-    );
-}
-
-#[tokio::test]
 async fn wiki_http_unknown_route() {
     let (base, _tmp) = spawn_wiki_server().await;
     let resp = reqwest::get(format!("{base}/nonexistent-route-xyz"))
@@ -756,6 +702,7 @@ async fn wiki_search_high_confidence() {
         None,
         program,
         Some(storage),
+        None,
         None,
     );
 
@@ -788,6 +735,7 @@ async fn wiki_search_empty_query() {
         program,
         Some(storage),
         None,
+        None,
     );
 
     agent.dispatch("start", HashMap::new()).await.unwrap();
@@ -816,6 +764,7 @@ async fn wiki_search_query_count() {
         None,
         program,
         Some(storage),
+        None,
         None,
     );
 
@@ -855,6 +804,7 @@ async fn wiki_qa_answer() {
         program,
         Some(storage),
         None,
+        None,
     );
 
     agent.dispatch("start", HashMap::new()).await.unwrap();
@@ -884,6 +834,7 @@ async fn wiki_qa_tracks_questions() {
         None,
         program,
         Some(storage),
+        None,
         None,
     );
 
@@ -1112,7 +1063,7 @@ async fn wiki_fact_check_majority_vote() {
         "YES this is accurate".to_string(),
     ]);
 
-    let program = parse_file("examples/fact_check_pool.forge");
+    let program = parse_file("tests/fixtures/agents/fact_check_pool.forge");
     let executor = TaskExecutor::new(program, mock_registry_from(mock), None);
     let result = executor.run().await;
     assert!(
@@ -1481,6 +1432,7 @@ async fn wiki_search_reindex_on_event() {
         program,
         Some(storage),
         None,
+        None,
     );
 
     agent.dispatch("start", HashMap::new()).await.unwrap();
@@ -1615,13 +1567,14 @@ async fn wiki_confidence_tier_medium() {
 // ═══════════════════════════════════════════════════════════════════
 // Confidence Branching: .sure / .unsure / else in search & Q&A
 // ═══════════════════════════════════════════════════════════════════
-// The `estimate_confidence` heuristic checks for hedging phrases:
-//   0 hedges → 0.85 (sure), 1 hedge → 0.77 (unsure), 5+ hedges → 0.45 (unreliable/else)
+// These tests set the mock's explicit confidence (#814 replaced the old
+// hedging heuristic): 0.69 is unsure, below 0.5 is unreliable/else.
 
 #[tokio::test]
 async fn wiki_search_unsure_branch() {
-    // Mock returns text with 1 hedging phrase → confidence ~0.77 → .unsure branch
+    // Explicit mock confidence 0.69 → .unsure branch
     let mock = MockProvider::new("mock")
+        .with_confidence(0.69)
         .with_response(
             "Search query:",
             "I think the task primitive is the core execution unit. Possibly related to agents.",
@@ -1659,8 +1612,9 @@ async fn wiki_search_unsure_branch() {
 
 #[tokio::test]
 async fn wiki_search_else_branch() {
-    // Mock returns text with 5+ hedging phrases → confidence ~0.45 → else branch
+    // Explicit mock confidence 0.45 → else branch
     let mock = MockProvider::new("mock")
+        .with_confidence(0.45)
         .with_response(
             "Search query:",
             "I'm not sure, I think it might be unclear, possibly it depends on context, I don't know exactly",
@@ -1698,8 +1652,9 @@ async fn wiki_search_else_branch() {
 
 #[tokio::test]
 async fn wiki_qa_unsure_branch() {
-    // Q&A with 1 hedging phrase → .unsure → "I'm not fully confident" prefix
+    // Explicit mock confidence 0.69 → .unsure → "I'm not fully confident" prefix
     let mock = MockProvider::new("mock")
+        .with_confidence(0.69)
         .with_response(
             "Do not invent syntax",
             "I think FORGE has multiple primitives for agent orchestration.",
@@ -1739,8 +1694,9 @@ async fn wiki_qa_unsure_branch() {
 
 #[tokio::test]
 async fn wiki_qa_else_branch() {
-    // Q&A with many hedging phrases → else → "I don't have enough information"
+    // Explicit mock confidence 0.45 → else → "I don't have enough information"
     let mock = MockProvider::new("mock")
+        .with_confidence(0.45)
         .with_response(
             "Do not invent syntax",
             "I'm not sure about this. I think it might be something, but it's unclear. Possibly it depends, I don't know",
@@ -1778,12 +1734,20 @@ async fn wiki_qa_else_branch() {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Real-LLM Tests (gated on ANTHROPIC_API_KEY)
+// Real-LLM Tests (require explicit opt-in — #288)
 // Uses claude-haiku-4-5-20251001 for speed.
-// Run with: ANTHROPIC_API_KEY=sk-... cargo test wiki_real_
+// Requires BOTH FORGE_LLM_LIVE=1 AND ANTHROPIC_API_KEY; a bare `cargo test`
+// (even with the API key in the environment) must never make paid calls.
+// Run with: FORGE_LLM_LIVE=1 ANTHROPIC_API_KEY=sk-... cargo test wiki_real_
 // ═══════════════════════════════════════════════════════════════════
 
 fn haiku_registry() -> Option<Arc<ProviderRegistry>> {
+    // Real-LLM opt-in (#288): both FORGE_LLM_LIVE=1 and a non-empty API key
+    // are required. Having just the key (common on dev laptops) must not
+    // trigger paid calls during a default `cargo test` run.
+    if std::env::var("FORGE_LLM_LIVE").ok().as_deref() != Some("1") {
+        return None;
+    }
     let api_key = std::env::var("ANTHROPIC_API_KEY").ok()?;
     if api_key.is_empty() {
         return None;
@@ -1800,9 +1764,17 @@ fn haiku_registry() -> Option<Arc<ProviderRegistry>> {
             api_key: Some(api_key),
             base_url: None,
             fallback: None,
-            capabilities: None,
+            capabilities: Some(forge::config::CapabilityOverride {
+                max_context_tokens: None,
+                quality_tier: Some(forge::llm::QualityTier::Balanced),
+                local: None,
+                cost_per_1k_input: None,
+                cost_per_1k_output: None,
+            }),
             headers: None,
             timeout_secs: None,
+            logprobs: None,
+            assumed_confidence: None,
         },
     );
 
@@ -1838,15 +1810,16 @@ async fn spawn_wiki_server_real() -> Option<(String, tempfile::TempDir)> {
 #[tokio::test]
 async fn wiki_real_search_returns_results() {
     let Some((base, _tmp)) = spawn_wiki_server_real().await else {
-        eprintln!("SKIP: ANTHROPIC_API_KEY not set");
+        eprintln!("SKIP: set FORGE_LLM_LIVE=1 and ANTHROPIC_API_KEY to run");
         return;
     };
 
     let resp = reqwest::get(format!("{base}/api_search?q=what+is+a+task+in+FORGE"))
         .await
         .expect("request failed");
-    assert_eq!(resp.status(), 200);
+    let status = resp.status();
     let body = resp.text().await.unwrap();
+    assert_eq!(status, 200, "real search failed: {body}");
     assert!(
         !body.is_empty(),
         "real LLM search should return non-empty results"
@@ -1858,7 +1831,7 @@ async fn wiki_real_search_returns_results() {
 #[tokio::test]
 async fn wiki_real_qa_answers_question() {
     let Some((base, _tmp)) = spawn_wiki_server_real().await else {
-        eprintln!("SKIP: ANTHROPIC_API_KEY not set");
+        eprintln!("SKIP: set FORGE_LLM_LIVE=1 and ANTHROPIC_API_KEY to run");
         return;
     };
 
@@ -1867,8 +1840,9 @@ async fn wiki_real_qa_answers_question() {
     ))
     .await
     .expect("request failed");
-    assert_eq!(resp.status(), 200);
+    let status = resp.status();
     let body = resp.text().await.unwrap();
+    assert_eq!(status, 200, "real Q&A failed: {body}");
     assert!(!body.is_empty(), "real LLM Q&A should return an answer");
     // The answer should mention at least some primitives
     assert!(
@@ -1881,15 +1855,16 @@ async fn wiki_real_qa_answers_question() {
 #[tokio::test]
 async fn wiki_real_fact_check() {
     let Some((base, _tmp)) = spawn_wiki_server_real().await else {
-        eprintln!("SKIP: ANTHROPIC_API_KEY not set");
+        eprintln!("SKIP: set FORGE_LLM_LIVE=1 and ANTHROPIC_API_KEY to run");
         return;
     };
 
     let resp = reqwest::get(format!("{base}/admin_fact_check?slug=getting-started"))
         .await
         .expect("request failed");
-    assert_eq!(resp.status(), 200);
+    let status = resp.status();
     let body = resp.text().await.unwrap();
+    assert_eq!(status, 200, "real fact-check failed: {body}");
     assert!(
         body.contains("Fact-Check")
             || body.contains("PASS")

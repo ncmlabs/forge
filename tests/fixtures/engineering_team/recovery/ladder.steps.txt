@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# ladder (#584, #603) — warden escalation ladder: Restart on the first crash,
+# Escalate on the second, and no subscriber disconnect. The coordinator
+# observes `WardenRestarted` (one new dispatch, never two from the replacement's
+# repeated `Boot`) and retires on `WardenEscalated`; it prints cause and
+# retry_count but never instance ids.
+#
+# Run from the repository root, after `cargo build -q`:
+#   bash tests/fixtures/engineering_team/recovery/ladder.steps.txt
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+ET_DIR="${ET_DIR:-$SCRIPT_DIR/..}"
+FORGE="${FORGE:-$ROOT/target/debug/forge}"
+ET_DIR="$(cd "$ET_DIR" && pwd)"
+if [ ! -x "$FORGE" ]; then
+  echo "ladder: forge binary not found: $FORGE" >&2
+  exit 1
+fi
+FORGE="$(cd "$(dirname "$FORGE")" && pwd)/$(basename "$FORGE")"
+P="$ET_DIR/recovery/ladder.forge"
+EXPECTED="$ET_DIR/recovery/ladder.expected.txt"
+CFG="$ET_DIR/mock.config.toml"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/home"
+export HOME="$WORK/home"
+unset FORGE_MOCK FORGE_APP_CONFIG FORGE_BUDGET FORGE_PROVIDER FORGE_TRACE FORGE_STORAGE_ROOT FORGE_OUTPUT
+export FORGE_CONFIG="$CFG"
+OUT="$WORK/out.json"
+TRACE="$WORK/trace.txt"
+cd "$WORK"
+
+timeout 30 env FORGE_TRACE=1 "$FORGE" run "$P" --json >"$OUT" 2>"$TRACE"
+rc=$?
+echo "exit=$rc"
+
+python3 - "$OUT" "$EXPECTED" <<'PY'
+import json, sys
+
+data = json.load(open(sys.argv[1]))["data"]
+expected = open(sys.argv[2]).read().splitlines()
+if data["output"] != expected:
+    print("data.output mismatch")
+    print(f"expected={expected}")
+    print(f"actual={data['output']}")
+    sys.exit(1)
+print("data.output matches expected")
+PY
+out_rc=$?
+
+python3 - "$OUT" "$TRACE" <<'PY'
+import json, re, sys
+
+lines = json.load(open(sys.argv[1]))["data"]["output"]
+actions = []
+for raw in open(sys.argv[2], encoding="utf-8"):
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        record = json.loads(raw)
+    except json.JSONDecodeError:
+        continue
+    if record.get("event") == "ward_action" and record.get("agent") == "worker":
+        actions.append(record)
+
+def fields(line):
+    return dict(re.findall(r"(\w+)=([^\s]+)", line))
+
+restarted = [fields(line) for line in lines if line.startswith("restarted ")]
+escalated = [fields(line) for line in lines if line.startswith("escalated ")]
+ok = (
+    len(actions) == 2
+    and [(a.get("failure_type"), a.get("response")) for a in actions]
+    == [("Crash", "Restart"), ("Crash", "Escalate")]
+    and len(restarted) == 1
+    and len(escalated) == 1
+    and restarted[0].get("agent") == "worker"
+    and escalated[0].get("agent") == "worker"
+    and restarted[0].get("cause") == str(actions[0].get("failure_type", "")).lower()
+    and escalated[0].get("cause") == str(actions[1].get("failure_type", "")).lower()
+    and restarted[0].get("retry_count") == str(actions[0].get("retry_count"))
+    and escalated[0].get("retry_count") == str(actions[1].get("retry_count"))
+)
+print(f"ward_actions_match={'yes' if ok else 'no'}")
+if not ok:
+    print(f"trace_actions={[(a.get('failure_type'), a.get('response'), a.get('retry_count')) for a in actions]}")
+    print(f"restarted={restarted}")
+    print(f"escalated={escalated}")
+    sys.exit(1)
+PY
+actions_rc=$?
+
+restarts="$(grep '"event":"ward_action"' "$TRACE" | grep '"failure_type":"Crash"' | grep -c '"response":"Restart"' || true)"
+escalations="$(grep '"event":"ward_action"' "$TRACE" | grep '"failure_type":"Crash"' | grep -c '"response":"Escalate"' || true)"
+disconnects="$(grep -c 'subscriber disconnected' "$TRACE" || true)"
+echo "crash_restart=$restarts"
+echo "crash_escalate=$escalations"
+echo "subscriber_disconnected=$disconnects"
+
+status=0
+[ "$rc" -eq 0 ] || status=1
+[ "$out_rc" -eq 0 ] || status=1
+[ "$actions_rc" -eq 0 ] || status=1
+[ "$restarts" -eq 1 ] || status=1
+[ "$escalations" -eq 1 ] || status=1
+[ "$disconnects" -eq 0 ] || status=1
+exit "$status"

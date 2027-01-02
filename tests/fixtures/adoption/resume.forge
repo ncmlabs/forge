@@ -1,0 +1,15 @@
+# Small CLI resume fixture (#601): a persistent memory agent in a system.
+# Without storage every run starts at count=0 note=""; with FORGE_STORAGE_ROOT
+# the second run sees the value written by the first.
+agent keeper
+  memory persistent
+    note: Text
+    count: Number
+  on start
+    say "count={memory.count} note={memory.note}"
+    memory.count = memory.count + 1
+    memory.note = "kept"
+
+system resume
+  use
+    k: keeper

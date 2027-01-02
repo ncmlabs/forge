@@ -183,14 +183,55 @@ fn parse_array_types() {
 fn parse_reason_expression() {
     let prog = parse_task_with("x = reason \"think about this\"");
     match bind_expr(first_stmt(&prog)) {
-        Expr::Reason(inner) => match &inner.node {
-            Expr::Template(parts) => match &parts[0].node {
-                TemplatePart::Text(t) => assert_eq!(t, "think about this"),
-                _ => panic!("expected text"),
-            },
-            _ => panic!("expected template"),
-        },
+        Expr::Reason(reason) => {
+            assert!(reason.phase.is_none(), "bare reason has no phase");
+            match &reason.prompt.node {
+                Expr::Template(parts) => match &parts[0].node {
+                    TemplatePart::Text(t) => assert_eq!(t, "think about this"),
+                    _ => panic!("expected text"),
+                },
+                _ => panic!("expected template"),
+            }
+        }
         other => panic!("expected Reason, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_reason_with_phase_clause() {
+    // Issue #361: trailing `for <phase>` attaches a routing key. The phase
+    // ident must accept names that collide with reserved words (`classify`,
+    // `plan`) — the position is unambiguous after `for`.
+    let cases = [
+        ("plan", "plan"),
+        ("implement", "implement"),
+        ("classify", "classify"),
+        ("ops_investigate", "ops_investigate"),
+    ];
+    for (input, expected) in cases {
+        let src = format!("x = reason \"draft\" for {}", input);
+        let prog = parse_task_with(&src);
+        let phase = match bind_expr(first_stmt(&prog)) {
+            Expr::Reason(reason) => reason
+                .phase
+                .as_ref()
+                .map(|p| p.node.clone())
+                .unwrap_or_default(),
+            other => panic!("expected Reason, got {:?}", other),
+        };
+        assert_eq!(phase, expected, "phase for {input}");
+    }
+}
+
+#[test]
+fn parse_classify_with_phase_clause() {
+    let prog = parse_task_with("x = classify message into [\"a\", \"b\"] for review");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Classify(c) => {
+            assert_eq!(c.phase.as_ref().unwrap().node, "review");
+            assert_eq!(c.labels.len(), 2);
+        }
+        other => panic!("expected Classify, got {:?}", other),
     }
 }
 
@@ -258,6 +299,290 @@ fn parse_exec_with_variable() {
             assert!(matches!(&inner.node, Expr::Ident(name) if name == "cmd"));
         }
         other => panic!("expected Exec, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_basic() {
+    let prog = parse_task_with("x = command \"git status\"");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(matches!(&cmd.cmd.node, Expr::Template(_)));
+            assert!(cmd.working_dir.is_none());
+            assert!(cmd.timeout.is_none());
+            assert!(cmd.background.is_none());
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_with_working_dir() {
+    let prog = parse_task_with("x = command \"ls\" in \"/tmp\"");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(cmd.working_dir.is_some());
+            assert!(cmd.timeout.is_none());
+            assert!(cmd.background.is_none());
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_with_timeout() {
+    let prog = parse_task_with("x = command \"slow\" timeout 60s");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(cmd.working_dir.is_none());
+            let dur = cmd.timeout.as_ref().unwrap();
+            assert_eq!(dur.node.value, 60);
+            assert!(matches!(dur.node.unit, DurationUnit::Seconds));
+            assert!(cmd.background.is_none());
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_all_modifiers() {
+    let prog = parse_task_with("x = command \"build\" in \"/project\" timeout 30m background true");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(cmd.working_dir.is_some());
+            let dur = cmd.timeout.as_ref().unwrap();
+            assert_eq!(dur.node.value, 30);
+            assert!(matches!(dur.node.unit, DurationUnit::Minutes));
+            assert!(cmd.background.as_ref().unwrap().node);
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_reordered_modifiers() {
+    let prog = parse_task_with("x = command \"run\" background true timeout 5m");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(cmd.working_dir.is_none());
+            let dur = cmd.timeout.as_ref().unwrap();
+            assert_eq!(dur.node.value, 5);
+            assert!(matches!(dur.node.unit, DurationUnit::Minutes));
+            assert!(cmd.background.as_ref().unwrap().node);
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_with_variable() {
+    let prog = parse_task_with("x = command cmd_var");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(matches!(&cmd.cmd.node, Expr::Ident(name) if name == "cmd_var"));
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_argv_basic() {
+    let prog = parse_task_with("x = command [\"git\", \"status\"]");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(matches!(&cmd.cmd.node, Expr::ArrayLit(elems) if elems.len() == 2));
+            assert!(cmd.working_dir.is_none());
+            assert!(cmd.timeout.is_none());
+            assert!(cmd.env.is_none());
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_argv_with_variable() {
+    let prog = parse_task_with("x = command [\"git\", \"commit\", \"-m\", msg]");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => match &cmd.cmd.node {
+            Expr::ArrayLit(elems) => {
+                assert_eq!(elems.len(), 4);
+                assert!(matches!(&elems[3].node, Expr::Ident(name) if name == "msg"));
+            }
+            _ => panic!("expected ArrayLit"),
+        },
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_argv_with_modifiers() {
+    let prog = parse_task_with("x = command [\"cargo\", \"test\"] in \"/project\" timeout 5m");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(matches!(&cmd.cmd.node, Expr::ArrayLit(elems) if elems.len() == 2));
+            assert!(cmd.working_dir.is_some());
+            let dur = cmd.timeout.as_ref().unwrap();
+            assert_eq!(dur.node.value, 5);
+            assert!(matches!(dur.node.unit, DurationUnit::Minutes));
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_with_env() {
+    let prog = parse_task_with("x = command \"build\" env { RUST_LOG: \"debug\" }");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(matches!(&cmd.cmd.node, Expr::Template(_)));
+            let entries = cmd.env.as_ref().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].node.key.node, "RUST_LOG");
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_argv_with_env() {
+    let prog = parse_task_with(
+        "x = command [\"cargo\", \"build\"] env { RUST_LOG: \"debug\", TARGET: arch }",
+    );
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(matches!(&cmd.cmd.node, Expr::ArrayLit(elems) if elems.len() == 2));
+            let entries = cmd.env.as_ref().unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].node.key.node, "RUST_LOG");
+            assert_eq!(entries[1].node.key.node, "TARGET");
+            assert!(matches!(&entries[1].node.value.node, Expr::Ident(name) if name == "arch"));
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_command_all_modifiers_with_env() {
+    let prog = parse_task_with(
+        "x = command [\"run\"] in \"/dir\" timeout 5m background true env { KEY: val }",
+    );
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Command(cmd) => {
+            assert!(matches!(&cmd.cmd.node, Expr::ArrayLit(_)));
+            assert!(cmd.working_dir.is_some());
+            assert!(cmd.timeout.is_some());
+            assert!(cmd.background.as_ref().unwrap().node);
+            let entries = cmd.env.as_ref().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].node.key.node, "KEY");
+        }
+        other => panic!("expected Command, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_session_basic() {
+    let prog = parse_task_with("x = session \"code-review\"");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Session(session) => {
+            assert!(matches!(&session.name.node, Expr::Template(_)));
+            assert!(session.agent.is_none());
+            assert!(session.prompt.is_none());
+            assert!(session.tools.is_none());
+            assert!(session.timeout.is_none());
+            assert!(session.budget.is_none());
+            assert!(session.gives.is_none());
+            assert!(session.on_progress.is_none());
+            assert!(session.on_complete.is_none());
+        }
+        other => panic!("expected Session, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_session_all_modifiers() {
+    let prog = parse_task_with(
+        "x = session \"code-review\" prompt review_prompt agent \"claude\" tools [\"Read\", tool_name] timeout 30m budget 2.0 gives AgentResult on progress -> emit ReviewUpdate(it) on complete -> emit ReviewDone(it)",
+    );
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Session(session) => {
+            assert!(matches!(&session.name.node, Expr::Template(_)));
+            assert!(
+                matches!(&session.prompt.as_ref().unwrap().node, Expr::Ident(name) if name == "review_prompt")
+            );
+            assert!(matches!(
+                &session.agent.as_ref().unwrap().node,
+                Expr::Template(_)
+            ));
+            match &session.tools.as_ref().unwrap().node {
+                Expr::ArrayLit(elems) => {
+                    assert_eq!(elems.len(), 2);
+                    assert!(matches!(&elems[1].node, Expr::Ident(name) if name == "tool_name"));
+                }
+                other => panic!("expected ArrayLit, got {:?}", other),
+            }
+            let dur = session.timeout.as_ref().unwrap();
+            assert_eq!(dur.node.value, 30);
+            assert!(matches!(dur.node.unit, DurationUnit::Minutes));
+            assert!(
+                matches!(&session.budget.as_ref().unwrap().node, Expr::NumberLit(n) if (*n - 2.0).abs() < f64::EPSILON)
+            );
+            assert!(matches!(
+                &session.gives.as_ref().unwrap().node,
+                TypeName::AgentResult
+            ));
+            assert_eq!(
+                session.on_progress.as_ref().unwrap().node.event.node,
+                "ReviewUpdate"
+            );
+            assert_eq!(
+                session.on_complete.as_ref().unwrap().node.event.node,
+                "ReviewDone"
+            );
+            assert!(matches!(
+                &session.on_progress.as_ref().unwrap().node.args[0].node.value.node,
+                Expr::Ident(name) if name == "it"
+            ));
+        }
+        other => panic!("expected Session, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_session_reordered_modifiers() {
+    let prog = parse_task_with(
+        "x = session label on complete -> emit Done(it) budget 1.5 timeout 5m prompt prompt_text agent agent_name tools [\"Read\"]",
+    );
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Session(session) => {
+            assert!(matches!(&session.name.node, Expr::Ident(name) if name == "label"));
+            assert!(
+                matches!(&session.prompt.as_ref().unwrap().node, Expr::Ident(name) if name == "prompt_text")
+            );
+            assert!(
+                matches!(&session.agent.as_ref().unwrap().node, Expr::Ident(name) if name == "agent_name")
+            );
+            assert!(session.tools.is_some());
+            assert!(session.timeout.is_some());
+            assert!(session.budget.is_some());
+            assert!(session.on_complete.is_some());
+        }
+        other => panic!("expected Session, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_session_progress_hook_only() {
+    let prog =
+        parse_task_with("x = session work on progress -> emit ProgressUpdate(it, state: status)");
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Session(session) => {
+            let hook = session.on_progress.as_ref().unwrap();
+            assert_eq!(hook.node.event.node, "ProgressUpdate");
+            assert_eq!(hook.node.args.len(), 2);
+            assert_eq!(hook.node.args[1].node.label.as_ref().unwrap().node, "state");
+        }
+        other => panic!("expected Session, got {:?}", other),
     }
 }
 
@@ -384,6 +709,98 @@ fn parse_fan_out_expression() {
         }
         other => panic!("expected FanOut, got {:?}", other),
     }
+}
+
+#[test]
+fn fan_out_first_branch_stays_a_postfix_expr() {
+    // `(n + 1 | n)` was an error and must stay one: a fan-out branch is a
+    // postfix expression, not a bare `expr`.
+    let src = "task test_task\n  do\n    x = (1 + 2 | 3)\n";
+    assert!(parse(src).is_err(), "(1 + 2 | 3) must not parse");
+    // Parenthesized expressions and postfix on them still parse.
+    for body in [
+        "x = (1)",
+        "x = (1 + 2)",
+        "x = (\"ab\").len",
+        "x = (\"ab\" | \"cd\").len",
+        "x = ((1) | 2)",
+        "x = (\"a\".trim() | \"b\")",
+        "x = (((((1)))))",
+    ] {
+        parse_task_with(body);
+    }
+    // `(a)` keeps its Paren node; `(a).b` is a field access on it.
+    match bind_expr(first_stmt(&parse_task_with("x = (1)"))) {
+        Expr::Paren(_) => {}
+        other => panic!("expected Paren, got {:?}", other),
+    }
+    match bind_expr(first_stmt(&parse_task_with("x = (\"ab\").len"))) {
+        Expr::FieldAccess(inner, _) if matches!(&inner.node, Expr::Paren(_)) => {}
+        other => panic!("expected FieldAccess on Paren, got {:?}", other),
+    }
+}
+
+#[test]
+fn fan_out_span_is_absolute_in_a_second_file() {
+    // A composed program parses each file at a cumulative base; the
+    // fan-out's span must be in joined coordinates, not the file's own.
+    let source = "task test_task\n  do\n    x = (\"a\" | \"b\")\n";
+    let base = "fn main\n  say 1\n".len() + 1; // separator between files
+    let prog =
+        forge::parser::parse_at(source, base).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    let stmt = first_stmt(&prog);
+    let expr = match stmt {
+        Stmt::Bind(_, expr) => expr,
+        other => panic!("expected bind, got {other:?}"),
+    };
+    assert!(matches!(expr.node, Expr::FanOut(_)), "got {:?}", expr.node);
+    assert_eq!(expr.span.start, base + source.find("(\"a\"").unwrap());
+    assert_eq!(expr.span.end, base + source.len() - 1); // just past the closing `)`
+
+    // With a trailing postfix op the span must stay absolute too.
+    let with_postfix = "task test_task\n  do\n    x = (\"a\" | \"b\").len\n";
+    let prog =
+        forge::parser::parse_at(with_postfix, base).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    let expr = match first_stmt(&prog) {
+        Stmt::Bind(_, expr) => expr,
+        other => panic!("expected bind, got {other:?}"),
+    };
+    assert_eq!(expr.span.start, base + with_postfix.find("(\"a\"").unwrap());
+    assert_eq!(expr.span.end, base + with_postfix.len() - 1);
+}
+
+#[test]
+fn deep_parenthesized_fan_out_and_additive_rows_parse_in_linear_time() {
+    // All three rows at depth 60, in one test: the first and third must
+    // parse, the second is an E001 at its first branch. Together they must
+    // stay well under 5 s in a debug build (the two-alternative grammar
+    // re-parsed each parenthesis and went exponential).
+    let mut fan_out = "n".to_string();
+    for _ in 0..60 {
+        fan_out = format!("({fan_out} | n)");
+    }
+    parse_task_with(&format!("x = {fan_out}"));
+
+    let mut bad_first = "(n + 1 | n)".to_string();
+    for _ in 0..59 {
+        bad_first = format!("({bad_first} | n)");
+    }
+    let src = format!("task test_task\n  do\n    x = {bad_first}\n");
+    let err = parse(&src).expect_err("(n + 1 | n) must not parse");
+    let diag = err.to_diagnostic("deep.forge");
+    assert_eq!(diag.code, "E001", "diagnostic: {diag:?}");
+    assert!(
+        diag.message
+            .contains("fan-out branch with an operator needs parentheses"),
+        "diagnostic: {}",
+        diag.message
+    );
+
+    let mut additive = "n + 1".to_string();
+    for _ in 0..60 {
+        additive = format!("({additive} + 1)");
+    }
+    parse_task_with(&format!("x = {additive}"));
 }
 
 #[test]
@@ -915,7 +1332,7 @@ fn parse_boundary_directive() {
 
 #[test]
 fn parse_hello_forge_file() {
-    let src = std::fs::read_to_string("examples/hello.forge").unwrap();
+    let src = std::fs::read_to_string("examples/basics/hello.forge").unwrap();
     let prog = parse(&src).unwrap();
     assert_eq!(prog.items.len(), 2);
     match &prog.items[0].node {
@@ -931,7 +1348,7 @@ fn parse_hello_forge_file() {
 
 #[test]
 fn parse_classify_forge_file() {
-    let src = std::fs::read_to_string("examples/classify.forge").unwrap();
+    let src = std::fs::read_to_string("examples/llm/classify.forge").unwrap();
     let prog = parse(&src).unwrap();
     assert_eq!(prog.items.len(), 3);
     assert!(matches!(&prog.items[0].node, TopLevel::Use(_)));
@@ -954,7 +1371,7 @@ fn parse_classify_forge_file() {
 
 #[test]
 fn parse_room_agent_forge_file() {
-    let src = std::fs::read_to_string("examples/tictactoe/room_agent.forge").unwrap();
+    let src = std::fs::read_to_string("tests/fixtures/tictactoe/room_agent.forge").unwrap();
     let prog = parse(&src).unwrap();
     assert!(prog.boundary.is_some());
     // event, event, states, type, agent = 5 items
@@ -963,7 +1380,7 @@ fn parse_room_agent_forge_file() {
 
 #[test]
 fn parse_platform_forge_file() {
-    let src = std::fs::read_to_string("examples/tictactoe/platform.forge").unwrap();
+    let src = std::fs::read_to_string("tests/fixtures/tictactoe/platform.forge").unwrap();
     let prog = parse(&src).unwrap();
     // use, pure, pure, contract, pool, system = 6 items
     assert!(prog.items.len() >= 5);
@@ -1079,7 +1496,7 @@ fn parse_spawn_with_all_options() {
             assert_eq!(s.options.len(), 3);
             // Check option types
             assert!(
-                matches!(&s.options[0].node, SpawnOption::KnowledgeFilter(cat) if cat.node == "moves")
+                matches!(&s.options[0].node, SpawnOption::KnowledgeFilter(cat) if literal_text(&cat.node) == "moves")
             );
             assert!(matches!(&s.options[1].node, SpawnOption::ConfidenceCap(_)));
             assert!(
@@ -1101,11 +1518,156 @@ fn parse_spawn_knowledge_filter_only() {
             assert_eq!(s.template.node, "specialist");
             assert_eq!(s.options.len(), 1);
             match &s.options[0].node {
-                SpawnOption::KnowledgeFilter(cat) => assert_eq!(cat.node, "syntax"),
+                SpawnOption::KnowledgeFilter(cat) => assert_eq!(literal_text(&cat.node), "syntax"),
                 other => panic!("expected KnowledgeFilter, got {:?}", other),
             }
         }
         other => panic!("expected Spawn, got {:?}", other),
+    }
+}
+
+// ── Spawn knowledge filter is an expression (#538) ──────────
+
+/// Assert `expr` is a plain Text literal (no interpolation) and return its text.
+fn literal_text(expr: &Expr) -> &str {
+    match expr {
+        Expr::Template(parts) => match parts.as_slice() {
+            [p] => match &p.node {
+                TemplatePart::Text(t) => t,
+                other => panic!("expected a plain Text part, got {:?}", other),
+            },
+            other => panic!("expected exactly one Text part, got {:?}", other),
+        },
+        other => panic!("expected a literal template, got {:?}", other),
+    }
+}
+
+/// The category expression of a lone `with knowledge where category == …` option.
+fn knowledge_filter_expr(prog: &Program) -> &Expr {
+    match first_stmt(prog) {
+        Stmt::Spawn(s) => match s.options.as_slice() {
+            [opt] => match &opt.node {
+                SpawnOption::KnowledgeFilter(e) => &e.node,
+                other => panic!("expected KnowledgeFilter, got {:?}", other),
+            },
+            other => panic!("expected exactly one spawn option, got {:?}", other),
+        },
+        other => panic!("expected Spawn, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_spawn_knowledge_filter_literal() {
+    let prog = parse_task_multiline(&[
+        r#"id = spawn specialist"#,
+        r#"  with knowledge where category == "TASKS""#,
+    ]);
+    assert!(matches!(
+        knowledge_filter_expr(&prog),
+        Expr::Template(parts) if matches!(&parts[..], [p] if matches!(&p.node, TemplatePart::Text(t) if t == "TASKS"))
+    ));
+}
+
+#[test]
+fn parse_spawn_knowledge_filter_interpolated() {
+    let prog = parse_task_multiline(&[
+        r#"id = spawn specialist"#,
+        r#"  with knowledge where category == "{topic}""#,
+    ]);
+    match knowledge_filter_expr(&prog) {
+        Expr::Template(parts) => match parts.as_slice() {
+            [p] => match &p.node {
+                TemplatePart::Interp(inner) => {
+                    assert!(matches!(&inner.node, Expr::Ident(name) if name == "topic"));
+                }
+                other => panic!("expected interpolation part, got {:?}", other),
+            },
+            other => panic!("expected exactly one template part, got {:?}", other),
+        },
+        other => panic!("expected Template, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_spawn_knowledge_filter_ident() {
+    let prog = parse_task_multiline(&[
+        r#"id = spawn specialist"#,
+        r#"  with knowledge where category == topic"#,
+    ]);
+    assert!(matches!(
+        knowledge_filter_expr(&prog),
+        Expr::Ident(name) if name == "topic"
+    ));
+}
+
+// ── Isolate worktree tests (#194) ───────────────────────────
+
+#[test]
+fn parse_spawn_with_isolate_worktree() {
+    let prog = parse_task_multiline(&["spawn worker", r#"  isolate worktree "feature/fix-123""#]);
+    match first_stmt(&prog) {
+        Stmt::Spawn(s) => {
+            assert_eq!(s.template.node, "worker");
+            assert_eq!(s.options.len(), 1);
+            match &s.options[0].node {
+                SpawnOption::Isolate(iso) => {
+                    assert!(matches!(&iso.strategy.node, IsolateStrategy::Worktree));
+                }
+                other => panic!("expected Isolate, got {:?}", other),
+            }
+        }
+        other => panic!("expected Spawn, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_spawn_isolate_with_other_options() {
+    let prog = parse_task_multiline(&[
+        r#"id = spawn implementer as "impl_1""#,
+        r#"  isolate worktree "feature/new""#,
+        r#"  with knowledge where category == "CODE""#,
+        r#"  with confidence_cap: 0.9"#,
+    ]);
+    match first_stmt(&prog) {
+        Stmt::Spawn(s) => {
+            assert_eq!(s.template.node, "implementer");
+            assert_eq!(s.options.len(), 3);
+            assert!(matches!(&s.options[0].node, SpawnOption::Isolate(_)));
+            assert!(matches!(
+                &s.options[1].node,
+                SpawnOption::KnowledgeFilter(_)
+            ));
+            assert!(matches!(&s.options[2].node, SpawnOption::ConfidenceCap(_)));
+        }
+        other => panic!("expected Spawn, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_session_with_isolate_worktree() {
+    let prog = parse_task_with(
+        r#"x = session "implement" agent "claude" prompt "do it" isolate worktree "feature/fix-123" timeout 30m"#,
+    );
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Session(session) => {
+            assert!(session.agent.is_some());
+            assert!(session.prompt.is_some());
+            assert!(session.timeout.is_some());
+            let iso = session.isolate.as_ref().expect("isolate should be Some");
+            assert!(matches!(&iso.strategy.node, IsolateStrategy::Worktree));
+        }
+        other => panic!("expected Session, got {:?}", other),
+    }
+}
+
+#[test]
+fn parse_session_without_isolate() {
+    let prog = parse_task_with(r#"x = session "code-review" agent "claude""#);
+    match bind_expr(first_stmt(&prog)) {
+        Expr::Session(session) => {
+            assert!(session.isolate.is_none());
+        }
+        other => panic!("expected Session, got {:?}", other),
     }
 }
 
@@ -1241,4 +1803,35 @@ fn parse_retire_alias_with_export() {
         },
         _ => panic!("expected task"),
     }
+}
+
+// ── Span base offset (#519) ──────────────────────────────────
+
+#[test]
+fn parse_at_shifts_every_top_level_span() {
+    let src = "task greet\n  do\n    say \"hi\"\n\npure double\n  needs n: Number\n  gives Number\n  do\n    give n * 2\n";
+    let shifted = forge::parser::parse_at(src, 1000).expect("parse_at failed");
+    assert_eq!(shifted.items.len(), 2);
+    for item in &shifted.items {
+        assert!(
+            item.span.start >= 1000 && item.span.end > item.span.start,
+            "span not shifted: {:?}",
+            item.span
+        );
+    }
+    // The same source at base 0 is byte-identical to `parse`.
+    let plain = parse(src).expect("parse failed");
+    let zero = forge::parser::parse_at(src, 0).expect("parse_at failed");
+    let spans = |p: &Program| p.items.iter().map(|i| i.span).collect::<Vec<_>>();
+    assert_eq!(spans(&plain), spans(&zero));
+    assert_eq!(spans(&plain)[0].start, 0);
+}
+
+#[test]
+fn parse_at_restores_the_base_after_a_parse_error() {
+    let bad = "task greet\n  do\n    say\n";
+    assert!(forge::parser::parse_at(bad, 5000).is_err());
+    // The failed parse must not leave the base behind for the next parse.
+    let ok = parse("task greet\n  do\n    say \"hi\"\n").expect("parse failed");
+    assert_eq!(ok.items[0].span.start, 0);
 }

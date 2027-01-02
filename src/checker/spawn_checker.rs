@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use crate::ast::*;
 use crate::diagnostic::Diagnostic;
 
+use super::{for_each_stmt_body, StatementBody};
+
 /// Run spawn checks on a single program.
 pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
@@ -21,33 +23,12 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         })
         .collect();
 
-    // Walk all statement-bearing bodies in the program
-    for item in &program.items {
-        match &item.node {
-            TopLevel::Task(t) => {
-                if let TaskBody::Do(stmts) = &t.body.node {
-                    check_stmts(stmts, &agents, file, &mut diagnostics);
-                }
-                if let Some(ref fail_stmts) = t.if_fails {
-                    check_stmts(fail_stmts, &agents, file, &mut diagnostics);
-                }
-            }
-            TopLevel::Agent(a) => {
-                for handler in &a.handlers {
-                    check_stmts(&handler.node.body, &agents, file, &mut diagnostics);
-                }
-            }
-            TopLevel::Flow(f) => {
-                for stage in &f.stages {
-                    check_stmts(&stage.node.body, &agents, file, &mut diagnostics);
-                }
-            }
-            TopLevel::FnMain(main) => {
-                check_stmts(&main.body, &agents, file, &mut diagnostics);
-            }
-            _ => {}
+    for_each_stmt_body(program, |body| {
+        if matches!(body, StatementBody::TaskIs(..) | StatementBody::Pure(_)) {
+            return;
         }
-    }
+        check_stmts(body.stmts(), &agents, file, &mut diagnostics);
+    });
 
     diagnostics
 }
@@ -70,14 +51,9 @@ fn check_stmt(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match &stmt.node {
-        Stmt::Retire(r) => {
-            // Warn if retire with knowledge export is used outside an agent
-            // (knowledge export requires a knowledge store, which only agents have).
-            if r.knowledge_export.is_some() {
-                // This is a best-effort check — at the checker level we can't
-                // always determine context, so we just warn.
-                // The runtime will produce a proper error if no knowledge store.
-            }
+        Stmt::Retire(_) => {
+            // Retire with knowledge export: the runtime will produce a proper
+            // error if no knowledge store — nothing to check statically.
         }
         Stmt::Spawn(s) => {
             let template_name = &s.template.node;
@@ -85,6 +61,7 @@ fn check_stmt(
                 if agent.stuck_policy.is_none() {
                     diagnostics.push(
                         Diagnostic::warning(
+                            "W080",
                             file,
                             format!(
                                 "spawning agent `{}` which has no failure policy",
@@ -137,6 +114,7 @@ fn check_find_in_expr(
             if !agents.contains_key(t.node.as_str()) {
                 diagnostics.push(
                     Diagnostic::warning(
+                        "W081",
                         file,
                         format!("find references unknown agent template `{}`", t.node),
                         t.span.start..t.span.end,

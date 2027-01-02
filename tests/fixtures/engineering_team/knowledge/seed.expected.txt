@@ -1,0 +1,2 @@
+seed_a=ok
+seed_b=ok

@@ -1,0 +1,13 @@
+{
+  "name": "second_gives_line",
+  "category": "parser",
+  "description": "A second gives line names the fault and the combined line",
+  "input": "task t\n  needs a: Text\n  gives Text\n  gives Number\n  do\n    give \"x\"\n",
+  "expected": {
+    "outcome": "parse_error",
+    "error_code": "E001",
+    "error_contains": [
+      "only one `gives` line: write `gives Text or Number`"
+    ]
+  }
+}

@@ -1,6 +1,7 @@
 use crate::llm::{
-    CompletionRequest, CompletionResponse, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
-    LLMProvider, ProviderCapabilities, ProviderError, QualityTier, ToolCallRequest,
+    AnswerConfidence, CompletionRequest, CompletionResponse, EmbeddingProvider, EmbeddingRequest,
+    EmbeddingResponse, LLMProvider, ProviderCapabilities, ProviderError, QualityTier,
+    ToolCallRequest,
 };
 use async_trait::async_trait;
 use std::collections::hash_map::DefaultHasher;
@@ -17,6 +18,7 @@ pub struct MockProvider {
     sequence: Option<(Vec<String>, Arc<AtomicUsize>)>,
     tool_call_response: Option<Vec<ToolCallRequest>>,
     tool_call_sequence: Option<(Vec<Vec<ToolCallRequest>>, Arc<AtomicUsize>)>,
+    confidence: AnswerConfidence,
 }
 
 impl MockProvider {
@@ -36,6 +38,7 @@ impl MockProvider {
             sequence: None,
             tool_call_response: None,
             tool_call_sequence: None,
+            confidence: AnswerConfidence::mock(0.85),
         }
     }
 
@@ -58,6 +61,21 @@ impl MockProvider {
         self
     }
 
+    /// Price this mock like a paid provider: `complete` then reports the
+    /// configured per-1K-token cost instead of `0.0`, so cost-tracking paths
+    /// (run, spawn, pool, send) are testable end to end without a real
+    /// provider. `[providers.*.capabilities]` in the config reaches this
+    /// through `build_provider` (#475). `None` keeps the current price.
+    pub fn with_cost(mut self, per_1k_input: Option<f32>, per_1k_output: Option<f32>) -> Self {
+        if let Some(cost) = per_1k_input {
+            self.caps.cost_per_1k_input_tokens = cost;
+        }
+        if let Some(cost) = per_1k_output {
+            self.caps.cost_per_1k_output_tokens = cost;
+        }
+        self
+    }
+
     /// Simulate tool call responses from the LLM.
     pub fn with_tool_call_response(mut self, tool_calls: Vec<ToolCallRequest>) -> Self {
         self.tool_call_response = Some(tool_calls);
@@ -69,6 +87,16 @@ impl MockProvider {
     /// exhausted, subsequent calls return no tool calls (draining, not cycling).
     pub fn with_tool_call_sequence(mut self, sequence: Vec<Vec<ToolCallRequest>>) -> Self {
         self.tool_call_sequence = Some((sequence, Arc::new(AtomicUsize::new(0))));
+        self
+    }
+
+    /// Set the mock's answer confidence: a number (`0.7`) or `None` for
+    /// unknown (#814). Default is 0.85, marked as mock.
+    pub fn with_confidence(mut self, confidence: impl Into<Option<f32>>) -> Self {
+        self.confidence = match confidence.into() {
+            Some(value) => AnswerConfidence::mock(value),
+            None => AnswerConfidence::unknown("mock confidence set to unknown"),
+        };
         self
     }
 }
@@ -105,15 +133,21 @@ impl LLMProvider for MockProvider {
             self.tool_call_response.clone().unwrap_or_default()
         };
 
+        let tokens_in = (req.prompt.len() / 4) as u32;
+        let tokens_out = (content.len() / 4) as u32;
+        let cost_usd = (tokens_in as f32 / 1000.0) * self.caps.cost_per_1k_input_tokens
+            + (tokens_out as f32 / 1000.0) * self.caps.cost_per_1k_output_tokens;
+
         Ok(CompletionResponse {
-            tokens_in: (req.prompt.len() / 4) as u32,
-            tokens_out: (content.len() / 4) as u32,
+            tokens_in,
+            tokens_out,
             content,
             tool_calls,
             latency_ms: 1,
             model_used: "mock-model".to_string(),
             provider_name: self.name.clone(),
-            cost_usd: 0.0,
+            cost_usd,
+            confidence: self.confidence.clone(),
         })
     }
 
@@ -146,6 +180,10 @@ impl EmbeddingProvider for MockEmbeddingProvider {
 
     fn embedding_dimensions(&self) -> usize {
         self.dimensions
+    }
+
+    fn cost_per_1k_tokens(&self) -> f32 {
+        0.0
     }
 
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {

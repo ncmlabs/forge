@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{AgentDecl, Program, Spanned, StatesDecl, TopLevel};
+use crate::diagnostic::Diagnostic;
 
 // ── Types ─────────────────────────────────────────────────────
 
@@ -24,18 +25,29 @@ pub struct ComposedProgram {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ComposeError {
-    #[error("duplicate symbol `{name}` defined in {file1} and {file2}")]
+    #[error("duplicate symbol `{name}` defined in {}", pair(file1, file2))]
     DuplicateSymbol {
         name: String,
         file1: String,
         file2: String,
     },
 
-    #[error("multiple `fn main` blocks found: {file1} and {file2}")]
+    #[error("multiple `fn main` blocks found: {}", pair(file1, file2))]
     MultipleFnMain { file1: String, file2: String },
 
-    #[error("multiple `system` declarations found: {file1} and {file2}")]
+    #[error("multiple `system` declarations found: {}", pair(file1, file2))]
     MultipleSystem { file1: String, file2: String },
+
+    #[error("parse error in {file}: {message}")]
+    ParseError { file: String, message: String },
+}
+
+fn pair(file1: &str, file2: &str) -> String {
+    if file1 == file2 {
+        file1.to_string()
+    } else {
+        format!("{file1} and {file2}")
+    }
 }
 
 // ── Core merge ────────────────────────────────────────────────
@@ -60,6 +72,7 @@ pub fn merge_programs(files: &[SourceFile]) -> Result<ComposedProgram, Vec<Compo
         sources.insert(file.path.clone(), file.source.clone());
 
         for item in &file.program.items {
+            let mut same_file_system = false;
             // Check singletons
             match &item.node {
                 TopLevel::FnMain(_) => {
@@ -74,6 +87,7 @@ pub fn merge_programs(files: &[SourceFile]) -> Result<ComposedProgram, Vec<Compo
                 }
                 TopLevel::System(_) => {
                     if let Some(prev) = system_file {
+                        same_file_system = prev == file.path;
                         errors.push(ComposeError::MultipleSystem {
                             file1: prev.to_string(),
                             file2: file.path.clone(),
@@ -86,8 +100,8 @@ pub fn merge_programs(files: &[SourceFile]) -> Result<ComposedProgram, Vec<Compo
             }
 
             // Check named symbols for duplicates (skip Use, FnMain, Import)
-            if let Some(name) = top_level_name(&item.node) {
-                check_symbol(name, &file.path, &mut symbols, &mut errors);
+            if let Some((name, _)) = top_level_named(&item.node).filter(|_| !same_file_system) {
+                check_symbol(&name.node, &file.path, &mut symbols, &mut errors);
             }
 
             all_items.push(item.clone());
@@ -125,54 +139,131 @@ fn check_symbol<'a>(
 
 /// Check whether a top-level item has a named symbol (used for counting).
 pub fn top_level_has_name(item: &TopLevel) -> bool {
-    top_level_name(item).is_some()
+    top_level_named(item).is_some()
 }
 
-/// Extract the name of a top-level declaration, if it's a named symbol.
-/// Returns None for Use, FnMain, and Import (which don't participate in symbol dedup).
-fn top_level_name(item: &TopLevel) -> Option<&str> {
+/// Extract the name span and source kind; None for Use, FnMain and Import.
+pub(crate) fn top_level_named(item: &TopLevel) -> Option<(&Spanned<String>, &'static str)> {
     match item {
-        TopLevel::Task(d) => Some(&d.name.node),
-        TopLevel::Pure(d) => Some(&d.name.node),
-        TopLevel::Flow(d) => Some(&d.name.node),
-        TopLevel::Agent(d) => Some(&d.name.node),
-        TopLevel::Pool(d) => Some(&d.name.node),
-        TopLevel::Event(d) => Some(&d.name.node),
-        TopLevel::States(d) => Some(&d.name.node),
-        TopLevel::TypeDef(d) => Some(&d.name.node),
-        TopLevel::Endpoint(d) => Some(&d.name.node),
-        TopLevel::Contract(d) => Some(&d.name.node),
-        TopLevel::Warden(d) => Some(&d.name.node),
-        TopLevel::System(d) => Some(&d.name.node),
+        TopLevel::Task(d) => Some((&d.name, "task")),
+        TopLevel::Pure(d) => Some((&d.name, "pure")),
+        TopLevel::Flow(d) => Some((&d.name, "flow")),
+        TopLevel::Agent(d) => Some((&d.name, "agent")),
+        TopLevel::Pool(d) => Some((&d.name, "pool")),
+        TopLevel::Event(d) => Some((&d.name, "event")),
+        TopLevel::States(d) => Some((&d.name, "states")),
+        TopLevel::TypeDef(d) => Some((&d.name, "type")),
+        TopLevel::Endpoint(d) => Some((&d.name, "endpoint")),
+        TopLevel::Contract(d) => Some((&d.name, "contract")),
+        TopLevel::Warden(d) => Some((&d.name, "warden")),
+        TopLevel::System(d) => Some((&d.name, "system")),
         TopLevel::Use(_) | TopLevel::FnMain(_) | TopLevel::Import(_) => None,
     }
 }
 
+// ── Composed checking (#516, #519) ────────────────────────────
+
+/// Check a multi-file project as one composed program (#516), naming the source
+/// file of every diagnostic (#519).
+///
+/// Each source is reparsed at a cumulative base offset, so the spans in the
+/// merged program are unique across files. `check_all` then runs once — a
+/// lifecycle declared in one file resolves from another — and every diagnostic
+/// is rebased onto the source it came from. The `SourceFile` programs used to
+/// run the project stay parsed at offset 0.
+pub fn check_composed(files: &[SourceFile]) -> Result<Vec<Diagnostic>, Vec<ComposeError>> {
+    let mut programs = Vec::with_capacity(files.len());
+    let mut bases = Vec::with_capacity(files.len()); // (path, base, source len)
+    let mut base = 0;
+
+    for file in files {
+        let program = match crate::parser::parse_at(&file.source, base) {
+            Ok(program) => program,
+            // Unreachable from the CLI: the file parsed before it got here. A
+            // parse error is still a diagnostic, never a panic.
+            Err(e) => return Ok(vec![e.to_diagnostic(&file.path)]),
+        };
+        bases.push((file.path.as_str(), base, file.source.len()));
+        programs.push(SourceFile {
+            path: file.path.clone(),
+            source: file.source.clone(),
+            program,
+        });
+        base += file.source.len() + 1;
+    }
+
+    let composed = merge_programs(&programs)?;
+    // No file name of its own: every diagnostic is attributed below.
+    let mut diagnostics = crate::checker::check_all(&composed.program, "");
+
+    for diag in &mut diagnostics {
+        if let Some((path, base, len)) = bases
+            .iter()
+            .rev()
+            .find(|(_, base, len)| diag.span.start >= *base && diag.span.start <= base + len)
+        {
+            diag.span = (diag.span.start - base)..(diag.span.end.saturating_sub(*base)).min(*len);
+            diag.file = path.to_string();
+        }
+    }
+
+    Ok(diagnostics)
+}
+
 // ── Public helpers for generated binaries ─────────────────────
+
+/// Merge `files` into one program, reparsing each at a cumulative base
+/// (a one-byte `"\n"` separator between files) so spans are unique across
+/// files and a span→file map such as `TaskExecutor::with_sources` can
+/// name the file and local line/column. Unlike the offset-0 programs in
+/// `files`, these spans are not local to any one file.
+pub fn merge_programs_with_bases(
+    files: &[SourceFile],
+) -> Result<ComposedProgram, Vec<ComposeError>> {
+    let mut programs = Vec::with_capacity(files.len());
+    let mut base = 0;
+    for file in files {
+        let program = crate::parser::parse_at(&file.source, base).map_err(|e| {
+            vec![ComposeError::ParseError {
+                file: file.path.clone(),
+                message: e.to_string(),
+            }]
+        })?;
+        programs.push(SourceFile {
+            path: file.path.clone(),
+            source: file.source.clone(),
+            program,
+        });
+        base += file.source.len() + 1;
+    }
+    merge_programs(&programs)
+}
 
 /// Parse embedded (filename, content) pairs and merge into a single Program.
 /// Used by generated binaries that embed .forge sources via `include_str!`.
+/// Sources are parsed at cumulative bases (a one-byte `"\n"` separator
+/// between files), the same layout `TaskExecutor::with_sources` stores, so
+/// runtime locations stay per-file.
 pub fn parse_and_merge_sources(sources: &[(&str, &str)]) -> Result<Program, String> {
-    let mut files = Vec::with_capacity(sources.len());
-
-    for (name, content) in sources {
-        let program = crate::parser::parse(content)
-            .map_err(|e| format!("parse error in {}: {}", name, e.to_diagnostic(name).message))?;
-        files.push(SourceFile {
-            path: name.to_string(),
-            source: content.to_string(),
-            program,
-        });
-    }
-
-    let composed = merge_programs(&files).map_err(|errs| {
-        errs.iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-
-    Ok(composed.program)
+    let files: Vec<SourceFile> = sources
+        .iter()
+        .map(|(name, content)| SourceFile {
+            path: (*name).to_string(),
+            source: (*content).to_string(),
+            program: Program {
+                boundary: None,
+                items: Vec::new(),
+            },
+        })
+        .collect();
+    merge_programs_with_bases(&files)
+        .map(|composed| composed.program)
+        .map_err(|errs| {
+            errs.iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
 }
 
 /// Find the (first or named) agent declaration in a merged program.
@@ -193,20 +284,11 @@ pub fn find_agent(program: &Program, name: Option<&str>) -> Option<AgentDecl> {
     })
 }
 
-/// Find a states declaration by name, or the first one if no name given.
+/// Find a states declaration by name. No name means no states.
 pub fn find_states(program: &Program, name: Option<&str>) -> Option<StatesDecl> {
+    let name = name?;
     program.items.iter().find_map(|item| match &item.node {
-        TopLevel::States(s) => {
-            if let Some(n) = name {
-                if s.name.node == n {
-                    Some(s.clone())
-                } else {
-                    None
-                }
-            } else {
-                Some(s.clone())
-            }
-        }
+        TopLevel::States(s) if s.name.node == name => Some(s.clone()),
         _ => None,
     })
 }
@@ -289,7 +371,7 @@ mod tests {
             .program
             .items
             .iter()
-            .filter_map(|i| top_level_name(&i.node))
+            .filter_map(|i| top_level_named(&i.node).map(|(name, _)| name.node.as_str()))
             .collect();
         assert!(names.contains(&"greet"));
         assert!(names.contains(&"double"));
@@ -344,6 +426,84 @@ mod tests {
         assert_eq!(
             detect_kind(&composed.program),
             Some(ProgramKind::Executable)
+        );
+    }
+
+    #[test]
+    fn same_file_merge_errors_name_the_file_once() {
+        let f = parse_source(
+            "a.forge",
+            "task greet\n  do\n    say \"hi\"\n\ntask greet\n  do\n    say \"hello\"\n",
+        );
+        let err = merge_programs(&[f]).unwrap_err();
+        assert_eq!(err.len(), 1);
+        assert_eq!(
+            err[0].to_string(),
+            "duplicate symbol `greet` defined in a.forge"
+        );
+
+        let f = parse_source(
+            "a.forge",
+            "fn main\n  say \"hi\"\n\nfn main\n  say \"bye\"\n",
+        );
+        let err = merge_programs(&[f]).unwrap_err();
+        assert_eq!(err.len(), 1);
+        assert_eq!(
+            err[0].to_string(),
+            "multiple `fn main` blocks found: a.forge"
+        );
+    }
+
+    #[test]
+    fn same_file_system_duplicate_is_reported_once() {
+        for source in ["system one\n\nsystem one\n", "system one\n\nsystem two\n"] {
+            let f = parse_source("a.forge", source);
+            let err = merge_programs(&[f]).unwrap_err();
+            assert_eq!(err.len(), 1, "{err:?}");
+            assert_eq!(
+                err[0].to_string(),
+                "multiple `system` declarations found: a.forge"
+            );
+        }
+    }
+
+    #[test]
+    fn check_composed_checks_across_files() {
+        // `b.forge` uses a lifecycle declared in `a.forge`: composed, it resolves.
+        let a = parse_source("a.forge", "states Greeting\n  idle -> greeting\n");
+        let b = parse_source(
+            "b.forge",
+            "agent bot\n  lifecycle: Greeting\n\n  on start()\n    say \"hi\"\n",
+        );
+
+        let diagnostics = check_composed(&[a, b]).expect("compose should succeed");
+        let errors: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.kind == crate::diagnostic::DiagnosticKind::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "cross-file lifecycle must resolve: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn check_composed_attributes_a_diagnostic_to_its_file() {
+        let a = parse_source("a.forge", "task greet\n  do\n    say \"hi\"\n");
+        let b_source = "agent bot\n  lifecycle: Missing\n\n  on start()\n    say \"hi\"\n";
+        let b = parse_source("b.forge", b_source);
+
+        let diagnostics = check_composed(&[a, b]).expect("compose should succeed");
+        let diag = diagnostics
+            .iter()
+            .find(|d| d.code == "E040")
+            .unwrap_or_else(|| panic!("expected an E040 diagnostic, got {diagnostics:?}"));
+        assert_eq!(diag.file, "b.forge");
+        assert_eq!(
+            b_source.get(diag.span.clone()),
+            Some("Missing"),
+            "span {:?} must slice the offending text out of b.forge",
+            diag.span
         );
     }
 }

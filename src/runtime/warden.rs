@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::ast::*;
-use crate::tracer::Tracer;
+use crate::tracer::{AgentIdentity, Tracer};
 
 // ── Failure & Response Types ────────────────────────────────────────────────
 
@@ -78,6 +78,12 @@ impl RetryTracker {
     pub fn all_counts(&self) -> &HashMap<(String, FailureType), u64> {
         &self.counts
     }
+
+    /// Clear all retry state (counts and group failures).
+    pub fn reset_all(&mut self) {
+        self.counts.clear();
+        self.group_failures.clear();
+    }
 }
 
 // ── Policy Resolver ─────────────────────────────────────────────────────────
@@ -103,6 +109,44 @@ pub fn resolve_policy<'a>(
         .iter()
         .find(|p| p.node.failure_type.node == failure_type)
         .map(|p| &p.node)
+}
+
+/// Built-in default policy for contradiction failures.
+/// Paper Section 7.3: nudge → restart (after 2) → escalate (after 4).
+/// Used as a fallback when no explicit `on contradiction:` policy is declared.
+pub fn default_contradiction_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: Spanned::new(FailureType::Contradiction, Span { start: 0, end: 0 }),
+        response: Spanned::new(WardResponse::Nudge, Span { start: 0, end: 0 }),
+        scope: Spanned::new(WardScope::This, Span { start: 0, end: 0 }),
+        after_clauses: vec![
+            Spanned::new(
+                AfterClause {
+                    count: 2,
+                    response: Spanned::new(WardResponse::Restart, Span { start: 0, end: 0 }),
+                },
+                Span { start: 0, end: 0 },
+            ),
+            Spanned::new(
+                AfterClause {
+                    count: 4,
+                    response: Spanned::new(WardResponse::Escalate, Span { start: 0, end: 0 }),
+                },
+                Span { start: 0, end: 0 },
+            ),
+        ],
+    }
+}
+
+/// Built-in default for budget failures when no `on budget` policy is
+/// declared: an exhausted shared run budget escalates terminally (#602).
+pub fn default_budget_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: Spanned::new(FailureType::Budget, Span { start: 0, end: 0 }),
+        response: Spanned::new(WardResponse::Escalate, Span { start: 0, end: 0 }),
+        scope: Spanned::new(WardScope::This, Span { start: 0, end: 0 }),
+        after_clauses: vec![],
+    }
 }
 
 /// Given a policy and the current retry count, determine the effective response
@@ -139,19 +183,61 @@ impl Warden {
 
     /// Handle a failure signal from a managed agent.
     /// Returns the action taken, or None if no policy covers this failure type.
+    /// For `Contradiction` failures, falls back to the built-in default policy
+    /// when no explicit `on contradiction:` policy is declared.
     pub fn handle_failure(
         &mut self,
         signal: &FailureSignal,
         agent_overrides: &[Spanned<WardPolicy>],
         timestamp_ms: u64,
     ) -> Option<WardAction> {
-        let policy = resolve_policy(&self.decl, agent_overrides, signal.failure_type)?;
+        self.handle_failure_for(signal, agent_overrides, timestamp_ms, None)
+    }
+
+    /// [`Warden::handle_failure`] with the affected instance named (#680): when
+    /// the supervisor knows which incarnation failed, the `ward_action` is
+    /// emitted through a tracer scoped to that pre-intervention instance, so
+    /// the intervention carries its `instance_id` and `attempt` and lands in
+    /// its summary row.
+    pub fn handle_failure_for(
+        &mut self,
+        signal: &FailureSignal,
+        agent_overrides: &[Spanned<WardPolicy>],
+        timestamp_ms: u64,
+        subject: Option<&AgentIdentity>,
+    ) -> Option<WardAction> {
+        // Try explicit policy first; fall back to built-in default for contradictions.
+        let fallback;
+        let policy = match resolve_policy(&self.decl, agent_overrides, signal.failure_type) {
+            Some(p) => p,
+            None if signal.failure_type == FailureType::Budget => {
+                fallback = default_budget_policy();
+                &fallback
+            }
+            None if signal.failure_type == FailureType::Contradiction => {
+                fallback = default_contradiction_policy();
+                &fallback
+            }
+            None => return None,
+        };
 
         let retry_count =
             self.retry_tracker
                 .record(&signal.agent_name, signal.failure_type, timestamp_ms);
 
-        let response = effective_response(policy, retry_count);
+        // `max_retries ... then escalate` is terminal: the failure that trips
+        // the rolling-window breaker is traced as one Escalate instead of the
+        // policy response, and the runtime stops the supervision group.
+        // Budget exhaustion is always terminal too: a restart or downgrade
+        // against an exhausted shared budget would spin, so the trace names
+        // the Escalate action actually taken (#602 decision 15).
+        let response = if signal.failure_type == FailureType::Budget
+            || self.circuit_breaker_tripped(timestamp_ms)
+        {
+            WardResponse::Escalate
+        } else {
+            effective_response(policy, retry_count)
+        };
 
         let action = WardAction {
             warden_name: self.decl.name.node.clone(),
@@ -164,6 +250,10 @@ impl Warden {
 
         // Trace the decision (Principle VIII)
         if let Some(tracer) = &self.tracer {
+            let tracer = match subject {
+                Some(identity) => tracer.scoped(identity.clone()),
+                None => Tracer::clone(tracer),
+            };
             tracer.ward_action(
                 &action.warden_name,
                 &action.agent_name,
@@ -209,23 +299,29 @@ impl Warden {
         }
     }
 
-    /// Remove an agent name from the manages list and clear its retry state.
-    pub fn release(&mut self, agent_name: &str) {
-        self.decl.manages.retain(|m| m.node != agent_name);
-        // Clear all retry tracker state for the released agent
+    /// Clear all retry tracker state for one agent without removing it from
+    /// the manages list (#737).
+    pub fn forget_agent_failures(&mut self, agent_name: &str) {
         for ft in [
             FailureType::Stuck,
             FailureType::Crash,
             FailureType::Hallucination,
+            FailureType::Contradiction,
             FailureType::Budget,
             FailureType::Timeout,
         ] {
             self.retry_tracker.reset_agent(agent_name, ft);
         }
     }
+
+    /// Remove an agent name from the manages list and clear its retry state.
+    pub fn release(&mut self, agent_name: &str) {
+        self.decl.manages.retain(|m| m.node != agent_name);
+        self.forget_agent_failures(agent_name);
+    }
 }
 
-fn duration_to_ms(d: &Duration) -> u64 {
+pub fn duration_to_ms(d: &Duration) -> u64 {
     match d.unit {
         DurationUnit::Seconds => d.value * 1000,
         DurationUnit::Minutes => d.value * 60 * 1000,

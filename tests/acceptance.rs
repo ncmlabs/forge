@@ -92,7 +92,7 @@ fn number_param(key: &str, val: f64) -> (String, ConfidentValue) {
 
 #[test]
 fn accept_uncertain_error() {
-    let diags = check_file("examples/uncertain_error.forge");
+    let diags = check_file("examples/errors/uncertain_error.forge");
     let errs = errors(&diags);
     assert!(!errs.is_empty(), "should detect unhandled uncertain");
     assert!(
@@ -104,8 +104,42 @@ fn accept_uncertain_error() {
 }
 
 #[test]
+fn accept_session_uncertain_error() {
+    let source = "task review\n  gives Text\n  do\n    result = session \"code-review\" prompt \"check\"\n    give result\n";
+    let program = forge::parser::parse(source).unwrap();
+    let mut diags = checker::check_all(&program, "session_uncertain.forge");
+    diags.extend(boundary_checker::check(&[(
+        &program,
+        "session_uncertain.forge",
+    )]));
+    let errs = errors(&diags);
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("unhandled uncertain")),
+        "session should be treated as uncertain/oracle output: {:?}",
+        errs.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn accept_command_gate_error() {
+    // #484: a command result must not reach an oracle verdict unchecked
+    // (the #431 shape: a failed test command classified as accepted).
+    let diags = check_file("examples/errors/command_gate_error.forge");
+    let errs = errors(&diags);
+    assert!(
+        errs.iter()
+            .any(|d| d.code == "E150" && d.message.contains("used before checking")),
+        "should detect an unchecked command result, got: {:?}",
+        errs.iter()
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn accept_pure_error() {
-    let diags = check_file("examples/pure_error.forge");
+    let diags = check_file("examples/errors/pure_error.forge");
     let errs = errors(&diags);
     assert!(!errs.is_empty(), "should detect LLM op in pure function");
     assert!(
@@ -117,7 +151,7 @@ fn accept_pure_error() {
 
 #[test]
 fn accept_states_error() {
-    let diags = check_file("examples/states_error.forge");
+    let diags = check_file("examples/errors/states_error.forge");
     let errs = errors(&diags);
     assert!(!errs.is_empty(), "should detect illegal transition");
     assert!(
@@ -131,8 +165,8 @@ fn accept_states_error() {
 #[test]
 fn accept_boundary_error() {
     let diags = check_files(&[
-        "examples/boundary_error_server.forge",
-        "examples/boundary_error_client.forge",
+        "examples/errors/boundary_error_server.forge",
+        "examples/errors/boundary_error_client.forge",
     ]);
     let errs = errors(&diags);
     assert!(!errs.is_empty(), "should detect cross-boundary reference");
@@ -144,11 +178,34 @@ fn accept_boundary_error() {
     );
 }
 
+/// #496 — undefined calls and impossible match patterns are errors.
+#[test]
+fn accept_resolution_error() {
+    let diags = check_file("examples/errors/resolution_error.forge");
+    let errs = errors(&diags);
+    for code in ["E160", "E161", "E162"] {
+        assert!(
+            errs.iter().any(|d| d.code == code),
+            "should report {}, got: {:?}",
+            code,
+            errs.iter()
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("tag patterns compare exact text")),
+        "E162 message should explain exact-text comparison, got: {:?}",
+        errs.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
+}
+
 // ── Runtime acceptance tests ─────────────────────────────────────
 
 #[tokio::test]
 async fn accept_hello_run() {
-    let program = parse_file("examples/hello.forge");
+    let program = parse_file("examples/basics/hello.forge");
     let mock = MockProvider::new("mock").with_default("mock response");
     let executor = TaskExecutor::new(program, mock_registry(mock), None);
     let result = executor.run().await;
@@ -165,7 +222,7 @@ async fn accept_hello_run() {
 async fn accept_research_run_without_search_provider() {
     // Without a configured search provider, search produces a FlowError
     // (it tries to connect to localhost:8080 SearXNG by default).
-    let program = parse_file("examples/research.forge");
+    let program = parse_file("examples/llm/research.forge");
     let mock = MockProvider::new("mock")
         .with_response("search", "Search results about artificial intelligence")
         .with_response("synthesize", "A synthesized report on AI advances")
@@ -182,9 +239,9 @@ async fn accept_research_run_without_search_provider() {
 #[tokio::test]
 async fn accept_tictactoe_game() {
     // Load room_agent (the agent under test) and platform (pure functions + states)
-    let room_source = std::fs::read_to_string("examples/tictactoe/room_agent.forge")
+    let room_source = std::fs::read_to_string("tests/fixtures/tictactoe/room_agent.forge")
         .expect("could not read room_agent.forge");
-    let platform_source = std::fs::read_to_string("examples/tictactoe/platform.forge")
+    let platform_source = std::fs::read_to_string("tests/fixtures/tictactoe/platform.forge")
         .expect("could not read platform.forge");
 
     let room_program = forge::parser::parse(&room_source).expect("parse room_agent failed");
@@ -228,6 +285,7 @@ async fn accept_tictactoe_game() {
         mock_registry(mock),
         None,
         combined_program,
+        None,
         None,
         None,
     );
@@ -370,7 +428,7 @@ async fn accept_tictactoe_game() {
 
 #[test]
 fn accept_fact_check_pool_parse() {
-    let diags = check_file("examples/fact_check_pool.forge");
+    let diags = check_file("tests/fixtures/agents/fact_check_pool.forge");
     let errs = errors(&diags);
     assert!(
         errs.is_empty(),
@@ -381,7 +439,7 @@ fn accept_fact_check_pool_parse() {
 
 #[tokio::test]
 async fn accept_fact_check_pool_run() {
-    let program = parse_file("examples/fact_check_pool.forge");
+    let program = parse_file("tests/fixtures/agents/fact_check_pool.forge");
     // Mock provider returns 3 identical responses for the 3 pool workers
     let mock = MockProvider::new("mock").with_default("YES this claim is factually accurate");
     let executor = TaskExecutor::new(program, mock_registry(mock), None);
@@ -406,7 +464,7 @@ async fn accept_fact_check_pool_run() {
 #[test]
 fn cli_check_valid_exits_zero() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
-        .args(["check", "examples/hello.forge"])
+        .args(["check", "examples/basics/hello.forge"])
         .output()
         .expect("failed to execute forge binary");
     assert!(
@@ -419,7 +477,7 @@ fn cli_check_valid_exits_zero() {
 #[test]
 fn cli_check_error_exits_nonzero() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
-        .args(["check", "examples/states_error.forge"])
+        .args(["check", "examples/errors/states_error.forge"])
         .output()
         .expect("failed to execute forge binary");
     assert!(

@@ -213,6 +213,7 @@ fn checker_warns_incomplete_coverage() {
   manages [worker]
 
   on crash: restart, all
+    after 2: escalate
 
 agent worker
   on start
@@ -295,8 +296,10 @@ fn checker_full_coverage_no_warnings() {
   on stuck: nudge, self
   on crash: restart, all
   on hallucination: replace, downstream
+  on contradiction: nudge, self
   on budget: escalate, self
   on timeout: restart, self
+  max_retries 3 per 1h then escalate
 
 agent worker
   on start
@@ -892,18 +895,21 @@ fn stuck_detector_hallucination_detection() {
     // Add turns with very low confidence
     sd.record_turn(TurnRecord {
         response_text: "I don't know".to_string(),
-        confidence: 0.1,
+        confidence: Some(0.1),
         memory_hash: 1,
+        input_hash: 1,
     });
     sd.record_turn(TurnRecord {
         response_text: "Maybe something".to_string(),
-        confidence: 0.2,
+        confidence: Some(0.2),
         memory_hash: 2,
+        input_hash: 2,
     });
     sd.record_turn(TurnRecord {
         response_text: "Not sure at all".to_string(),
-        confidence: 0.15,
+        confidence: Some(0.15),
         memory_hash: 3,
+        input_hash: 3,
     });
 
     // All 3 recent turns have confidence < 0.3
@@ -918,20 +924,101 @@ fn stuck_detector_not_hallucinating_with_mixed_confidence() {
 
     sd.record_turn(TurnRecord {
         response_text: "Good answer".to_string(),
-        confidence: 0.9,
+        confidence: Some(0.9),
         memory_hash: 1,
+        input_hash: 1,
     });
     sd.record_turn(TurnRecord {
         response_text: "Unsure".to_string(),
-        confidence: 0.2,
+        confidence: Some(0.2),
         memory_hash: 2,
+        input_hash: 2,
     });
     sd.record_turn(TurnRecord {
         response_text: "Another good one".to_string(),
-        confidence: 0.8,
+        confidence: Some(0.8),
         memory_hash: 3,
+        input_hash: 3,
     });
 
     // Mixed confidence — not hallucinating
     assert!(!sd.is_hallucinating());
+}
+
+// ── Issue #247: Circuit breaker reset + half-open recovery ─────────────────
+
+#[test]
+fn retry_tracker_reset_all_clears_everything() {
+    let mut tracker = RetryTracker::new();
+
+    tracker.record("agent_a", FailureType::Stuck, 1000);
+    tracker.record("agent_a", FailureType::Crash, 2000);
+    tracker.record("agent_b", FailureType::Stuck, 3000);
+    assert_eq!(tracker.count("agent_a", FailureType::Stuck), 1);
+    assert_eq!(tracker.count("agent_a", FailureType::Crash), 1);
+    assert_eq!(tracker.count("agent_b", FailureType::Stuck), 1);
+    assert_eq!(tracker.group_count_in_window(5000, 10000), 3);
+
+    tracker.reset_all();
+
+    assert_eq!(tracker.count("agent_a", FailureType::Stuck), 0);
+    assert_eq!(tracker.count("agent_a", FailureType::Crash), 0);
+    assert_eq!(tracker.count("agent_b", FailureType::Stuck), 0);
+    assert_eq!(tracker.group_count_in_window(5000, 10000), 0);
+}
+
+#[test]
+fn circuit_breaker_clears_after_reset_all() {
+    let decl = basic_warden(); // max_retries: 5 per 60s
+    let mut warden = Warden::new(decl, None);
+
+    let signal = FailureSignal {
+        agent_name: "agent_a".to_string(),
+        failure_type: FailureType::Crash,
+        detail: "crashed".to_string(),
+    };
+
+    // Trip the circuit breaker
+    for i in 0..5 {
+        warden.handle_failure(&signal, &[], i * 1000);
+    }
+    assert!(warden.circuit_breaker_tripped(5000));
+
+    // Reset clears the breaker
+    warden.retry_tracker.reset_all();
+    assert!(!warden.circuit_breaker_tripped(5000));
+}
+
+#[test]
+fn duration_to_ms_conversions() {
+    use forge::runtime::warden::duration_to_ms;
+
+    assert_eq!(
+        duration_to_ms(&Duration {
+            value: 30,
+            unit: DurationUnit::Seconds,
+        }),
+        30_000
+    );
+    assert_eq!(
+        duration_to_ms(&Duration {
+            value: 5,
+            unit: DurationUnit::Minutes,
+        }),
+        300_000
+    );
+    assert_eq!(
+        duration_to_ms(&Duration {
+            value: 1,
+            unit: DurationUnit::Hours,
+        }),
+        3_600_000
+    );
+    assert_eq!(
+        duration_to_ms(&Duration {
+            value: 1,
+            unit: DurationUnit::Days,
+        }),
+        86_400_000
+    );
 }

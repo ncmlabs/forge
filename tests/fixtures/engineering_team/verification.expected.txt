@@ -1,0 +1,2 @@
+check failed + reviewer sure -> unverified
+check passed + reviewer sure -> verified

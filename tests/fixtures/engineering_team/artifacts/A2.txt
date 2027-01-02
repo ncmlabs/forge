@@ -1,0 +1,4 @@
+revision: A2
+package: A
+status: ready
+summary: retry budget contract; completes the draft revision A1

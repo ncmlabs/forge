@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "calls": [
+    {
+      "key": "9fffb4598b7997b75c944277807a2f6288af8184b8bb2086f91d1b4cf0091d22",
+      "index": 0,
+      "provider": "mock",
+      "prompt_preview": "is revision A2 correct?",
+      "response": {
+        "content": "mock response",
+        "tool_calls": [],
+        "model_used": "mock-model",
+        "provider_name": "mock"
+      }
+    },
+    {
+      "key": "9fffb4598b7997b75c944277807a2f6288af8184b8bb2086f91d1b4cf0091d22",
+      "index": 1,
+      "provider": "mock",
+      "prompt_preview": "is revision A2 correct?",
+      "response": {
+        "content": "mock response",
+        "tool_calls": [],
+        "model_used": "mock-model",
+        "provider_name": "mock"
+      }
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+# Knowledge retrieval, references and superseding (#604): `knowledge.query`
+# shares the retrieval path with `recall`, `knowledge.list` returns references,
+# `knowledge.open` opens one by id, and `knowledge.supersede` replaces an entry.
+task retrieve
+  needs question: Text, max_tokens: Number
+  gives Text
+  do
+    prior = knowledge.query(query: question, max_tokens: max_tokens)
+    when prior.sure -> give prior
+    when prior.unsure -> give "partial memory: {prior}"
+    else -> give "no matching memory"
+
+agent librarian
+  knowledge store: ".forge-knowledge/example-query"
+  on start
+    learn "Tasks can call oracle primitives" category: "TASKS"
+    bounded = knowledge.query(query: "oracle primitives", max_tokens: 512)
+    when bounded.sure -> say bounded
+    else -> say retrieve("oracle primitives", 512)
+    refs = knowledge.list(query: "oracle primitives", limit: 5)
+    say "references: {refs.length}"
+    for ref in refs
+      entry = knowledge.open(id: ref.id, max_tokens: 512)
+      when entry.sure -> say entry
+      else -> say "unreadable {ref.id}"
+      updated = knowledge.supersede(id: ref.id, content: "Tasks can call oracle primitives and effects")
+      say "superseded: {updated}"
+      old = try knowledge.open(id: ref.id, max_tokens: 512) or "superseded"
+      say "old: {old}"
+      current = knowledge.open(id: updated, max_tokens: 512)
+      when current.sure -> say current
+      else -> say "unreadable {updated}"
+      again = try knowledge.supersede(id: ref.id, content: "another revision") or "already superseded"
+      say "again: {again}"
+    missing = try knowledge.open(id: "missing", max_tokens: 10) or "not found"
+    say "missing: {missing}"
+    retire
+
+fn main
+  spawn librarian as "librarian"

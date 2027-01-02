@@ -2,14 +2,23 @@
 /bin
 .worktrees/
 .claude/
+# Runtime state written relative to the cwd by agents (`knowledge store:`),
+# session and command data. A clone-dev test run used to leave a tracked
+# knowledge store behind (#479 review).
+.forge-knowledge/
+/ks/
+.forge-data/
 .forge-security-allow
 docs/superpowers/
-forge-principles.md
 providers.md
 forge.config.toml
 config/forge.config.toml
 config/claude.config.toml
 config/ollama.config.toml
+
+# ...except the template fixtures: `forge init` ships a mock-default config
+# on purpose (#481), and without this negation `git add` drops it silently.
+!templates/init/*/forge.config.toml
 
 # Playwright E2E tests
 tests/e2e/node_modules/

@@ -2,6 +2,7 @@
 // See issue #8 and providers.md for full specification
 
 pub mod cost_tracker;
+pub mod fixtures;
 pub mod providers;
 pub mod registry;
 
@@ -21,6 +22,10 @@ pub struct CapabilityHint {
     pub local_only: bool,
     pub max_cost_per_call: Option<f32>,
     pub provider_name: Option<String>,
+    /// Routing phase (#361). When set, the registry consults the configured
+    /// `[llm.routing]` table to pick a provider chain. `provider_name` still
+    /// wins over `phase` when both are set — explicit pin beats config.
+    pub phase: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Deserialize)]
@@ -73,6 +78,11 @@ pub struct CompletionRequest {
     pub stop_sequences: Vec<String>,
     pub json_mode: bool,
     pub tools: Vec<ToolDefinition>,
+    /// Ask an OpenAI-compatible provider for token log probabilities. The
+    /// generic flag is narrowed by the provider's own config; the registry
+    /// clears it for a provider that refused the field (#814). A skill run
+    /// clears it after its first tool call.
+    pub logprobs: bool,
 }
 
 impl CompletionRequest {
@@ -85,6 +95,7 @@ impl CompletionRequest {
             stop_sequences: vec![],
             json_mode: false,
             tools: vec![],
+            logprobs: true,
         }
     }
 
@@ -109,6 +120,101 @@ impl CompletionRequest {
     }
 }
 
+// ── Answer confidence (#814) ──────────────────────────────────────────────────
+
+/// Where a model answer's confidence came from. `Unknown` carries the reason
+/// it has no number; the trace and new recordings store both (#814).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfidenceOrigin {
+    Measured,
+    Unknown {
+        reason: String,
+    },
+    Config,
+    Mock,
+    Estimate,
+    /// A `classify` answer outside its labels: 0.0 by the label rule (#814).
+    Label,
+}
+
+impl ConfidenceOrigin {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ConfidenceOrigin::Measured => "measured",
+            ConfidenceOrigin::Unknown { .. } => "unknown",
+            ConfidenceOrigin::Config => "config",
+            ConfidenceOrigin::Mock => "mock",
+            ConfidenceOrigin::Estimate => "estimate",
+            ConfidenceOrigin::Label => "label",
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            ConfidenceOrigin::Unknown { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// A model answer's confidence: a number measured or set, or unknown with the
+/// reason. Unknown is a state of its own, never a number (#814).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnswerConfidence {
+    pub value: Option<f32>,
+    pub origin: ConfidenceOrigin,
+}
+
+impl AnswerConfidence {
+    pub const fn measured(value: f32) -> Self {
+        Self {
+            value: Some(value),
+            origin: ConfidenceOrigin::Measured,
+        }
+    }
+
+    pub const fn mock(value: f32) -> Self {
+        Self {
+            value: Some(value),
+            origin: ConfidenceOrigin::Mock,
+        }
+    }
+
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        Self {
+            value: None,
+            origin: ConfidenceOrigin::Unknown {
+                reason: reason.into(),
+            },
+        }
+    }
+
+    /// Fill an unknown value with the provider's `assumed_confidence`. A
+    /// measured or mock value is never replaced (#814).
+    pub fn with_assumed(self, assumed: Option<f32>) -> Self {
+        match (self.value, assumed) {
+            (None, Some(value)) => Self {
+                value: Some(value),
+                origin: ConfidenceOrigin::Config,
+            },
+            _ => self,
+        }
+    }
+
+    /// Lower the value to `max` without changing where it came from. Unknown
+    /// stays unknown (#814).
+    pub fn capped_to(mut self, max: f32) -> Self {
+        if let Some(value) = self.value {
+            self.value = Some(value.min(max));
+        }
+        self
+    }
+
+    pub fn is_old_estimate(&self) -> bool {
+        matches!(self.origin, ConfidenceOrigin::Estimate)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompletionResponse {
     pub content: String,
@@ -119,35 +225,21 @@ pub struct CompletionResponse {
     pub model_used: String,
     pub provider_name: String,
     pub cost_usd: f32,
-}
-
-impl CompletionResponse {
-    /// Heuristic confidence estimate for POC — replace with logprobs when available.
-    pub fn estimate_confidence(&self) -> f32 {
-        let hedging_phrases = [
-            "i'm not sure",
-            "i think",
-            "possibly",
-            "might be",
-            "i cannot",
-            "i don't know",
-            "unclear",
-            "it depends",
-        ];
-        let lower = self.content.to_lowercase();
-        let hedge_count = hedging_phrases
-            .iter()
-            .filter(|p| lower.contains(*p))
-            .count();
-
-        (0.85 - (hedge_count as f32 * 0.08)).max(0.3)
-    }
+    pub confidence: AnswerConfidence,
 }
 
 // ── Error types ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Error, Clone)]
 pub enum ProviderError {
+    /// `forge.config.toml` cannot serve a request as written — a
+    /// `[llm.routing]` phase with an empty chain or a name no `[providers.*]`
+    /// entry defines (#503), collected across every bad phase (#509). Not an
+    /// `Unavailable` provider: nothing was ever called, and the message must
+    /// not claim a provider is down when the config is what is wrong.
+    #[error("invalid [llm] configuration: {reason}")]
+    InvalidConfig { reason: String },
+
     #[error("provider '{provider}' is unavailable: {reason}")]
     Unavailable { provider: String, reason: String },
 
@@ -163,6 +255,13 @@ pub enum ProviderError {
     #[error("provider '{provider}' rejected request: {reason}")]
     Rejected { provider: String, reason: String },
 
+    /// The endpoint refused a request that really carried `logprobs`, on an
+    /// eligible 4xx, naming the field in its error body (#814). Only the
+    /// registry acts on this variant: it repeats once without the field.
+    /// It must not leave the registry except as a budget error.
+    #[error("provider '{provider}' refused logprobs: {reason}")]
+    LogprobsRefused { provider: String, reason: String },
+
     #[error("cost limit exceeded: estimated ${estimate:.4}, budget ${budget:.4}")]
     BudgetExceeded { estimate: f32, budget: f32 },
 
@@ -177,6 +276,14 @@ pub enum ProviderError {
 
     #[error("network error: {0}")]
     Network(String),
+
+    /// Fixture record/replay failure (#478). The message is already user-facing.
+    #[error("{0}")]
+    Fixture(String),
+
+    /// The shared run budget stopped a provider attempt before dispatch (#602).
+    #[error("{0}")]
+    Budget(#[from] crate::llm::cost_tracker::BudgetError),
 }
 
 // ── Tool-use types (issue #40 — skill bridge) ───────────────────────────────
@@ -190,7 +297,7 @@ pub struct ToolDefinition {
 }
 
 /// A tool call requested by the LLM.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallRequest {
     pub id: String,
     pub name: String,
@@ -209,9 +316,9 @@ pub trait LLMProvider: Send + Sync {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError>;
 
+    /// Default: no check is made. A provider that can check connectivity
+    /// without spending money overrides this.
     async fn health_check(&self) -> Result<(), ProviderError> {
-        self.complete(CompletionRequest::simple("ping").with_max_tokens(1))
-            .await?;
         Ok(())
     }
 
@@ -247,6 +354,11 @@ pub struct EmbeddingResponse {
 pub trait EmbeddingProvider: Send + Sync {
     fn name(&self) -> &str;
     fn embedding_dimensions(&self) -> usize;
+    /// Price per 1K tokens for budget admission. Unknown providers default to
+    /// a positive price (treated as paid); free providers return `0.0`.
+    fn cost_per_1k_tokens(&self) -> f32 {
+        0.001
+    }
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError>;
 }
 

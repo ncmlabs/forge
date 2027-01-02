@@ -1,0 +1,35 @@
+#! boundary: server
+
+use
+  web.search
+  llm.classify
+
+event MatchRequest
+  player: Text
+  rank: Number
+
+event MatchFound
+  player_a: Text
+  player_b: Text
+  room: Text
+
+flow matchmaking
+  needs request: MatchRequest
+  gives MatchFound
+
+  stage find_opponents
+    candidates = search "players near rank {request.rank}"
+    when candidates.sure -> give candidates
+    else -> give "no matches"
+
+  stage select_best
+    needs find_opponents.candidates
+    pick = classify (find_opponents.candidates) into ["ideal", "good", "acceptable"]
+    when pick.sure -> give pick
+    when pick.unsure -> give pick
+    else -> give "random"
+
+  stage create_match
+    needs select_best.pick
+    emit MatchFound(player_a: request.player, player_b: select_best.pick, room: "lobby")
+    give MatchFound(player_a: request.player, player_b: select_best.pick, room: "lobby")

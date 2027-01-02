@@ -184,3 +184,92 @@ agent room
     assert!(warns[0].message.contains("reason"));
     assert!(warns[0].message.contains("LLM"));
 }
+
+#[test]
+fn session_in_requires_is_warning() {
+    let source = "\
+agent room
+  on review()
+    requires session \"code-review\" prompt \"check this\"
+    say \"ok\"
+";
+    let diags = check(source);
+    let warns = warnings(&diags);
+    assert_eq!(warns.len(), 1);
+    assert!(warns[0].message.contains("session"));
+    assert!(warns[0].message.contains("external agent"));
+}
+
+#[test]
+fn recall_in_requires_is_warning() {
+    let source = "\
+agent room
+  on move(player: Text, cell: Number)
+    requires recall \"\" == \"\"
+    say \"ok\"
+";
+    let diags = check(source);
+    let warns = warnings(&diags);
+    assert_eq!(warns.len(), 1, "got: {:?}", diags);
+    assert!(warns[0].message.contains("recall"));
+    assert!(warns[0].message.contains("knowledge"));
+}
+
+#[test]
+fn knowledge_query_in_requires_is_warning() {
+    let source = "\
+agent room
+  on move(player: Text, cell: Number)
+    requires knowledge.query(query: \"\", max_tokens: 10) == \"\"
+    say \"ok\"
+";
+    let diags = check(source);
+    let warns = warnings(&diags);
+    assert_eq!(warns.len(), 1, "got: {:?}", diags);
+    assert!(warns[0].message.contains("knowledge.query"));
+    assert!(warns[0].message.contains("knowledge"));
+}
+
+#[test]
+fn knowledge_list_and_open_in_requires_are_warnings() {
+    for (call, name) in [
+        ("knowledge.list(query: \"\", limit: 5)", "knowledge.list"),
+        (
+            "knowledge.open(id: \"x\", max_tokens: 10)",
+            "knowledge.open",
+        ),
+        (
+            "knowledge.supersede(id: \"x\", content: \"y\")",
+            "knowledge.supersede",
+        ),
+    ] {
+        let source = format!(
+            "agent room\n  on move(player: Text, cell: Number)\n    requires {call} == \"\"\n    say \"ok\"\n"
+        );
+        let diags = check(&source);
+        let warns = warnings(&diags);
+        assert_eq!(warns.len(), 1, "{name}: {diags:?}");
+        assert!(warns[0].message.contains(name), "{name}: {diags:?}");
+        assert!(warns[0].message.contains("knowledge"));
+    }
+}
+
+#[test]
+fn knowledge_supersede_in_requires_is_flagged_as_an_effect() {
+    let source = "\
+agent room
+  on move(player: Text, cell: Number)
+    requires knowledge.supersede(id: \"x\", content: \"new\") == \"x\"
+    say \"ok\"
+";
+    let diags = check(source);
+    let warns = warnings(&diags);
+    assert_eq!(warns.len(), 1, "{diags:?}");
+    assert_eq!(warns[0].code, "W073");
+    assert!(warns[0].message.contains("knowledge.supersede"));
+    assert!(
+        warns[0].label.contains("side effect"),
+        "{:?}",
+        warns[0].label
+    );
+}

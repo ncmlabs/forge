@@ -1,0 +1,28 @@
+# Retry cap (#579). The worker crashes on every turn, so the warden's
+# `max_retries 2 per 10s then escalate` restarts it once and then trips its
+# terminal cap: one `Escalate` ward action and a retry-limit runtime error.
+
+event Probe
+  n: Number
+
+agent worker
+  subscribe Probe
+  on start
+    emit Probe(n: 1)
+  on Probe(n: Number)
+    requires n < 0 on fail: crash
+    say "worker=alive"
+
+warden foreman
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 2 per 10s then escalate
+
+system breaker
+  use
+    work: worker

@@ -50,6 +50,7 @@ fn check_requires_expr(
         Expr::Reason(_) => {
             diagnostics.push(
                 Diagnostic::warning(
+                    "W070",
                     file,
                     "requires clause uses LLM operation `reason`",
                     expr.span.start..expr.span.end,
@@ -61,6 +62,7 @@ fn check_requires_expr(
         Expr::Classify(_) => {
             diagnostics.push(
                 Diagnostic::warning(
+                    "W071",
                     file,
                     "requires clause uses LLM operation `classify`",
                     expr.span.start..expr.span.end,
@@ -72,6 +74,7 @@ fn check_requires_expr(
         Expr::Search(_) => {
             diagnostics.push(
                 Diagnostic::warning(
+                    "W072",
                     file,
                     "requires clause uses LLM operation `search`",
                     expr.span.start..expr.span.end,
@@ -83,6 +86,7 @@ fn check_requires_expr(
         Expr::Recall(_) => {
             diagnostics.push(
                 Diagnostic::warning(
+                    "W073",
                     file,
                     "requires clause uses knowledge operation `recall`",
                     expr.span.start..expr.span.end,
@@ -91,9 +95,34 @@ fn check_requires_expr(
                 .with_help("use a `pure` function instead"),
             );
         }
+        Expr::MethodCall(inner, _, args) => {
+            if let Some((spec, _)) = expr.node.knowledge_call() {
+                let detail = if spec.oracle {
+                    "knowledge retrieval is non-deterministic — preconditions should be deterministic"
+                } else {
+                    "knowledge writes are side effects — preconditions should be deterministic"
+                };
+                diagnostics.push(
+                    Diagnostic::warning(
+                        "W073",
+                        file,
+                        format!("requires clause uses knowledge operation `{}`", spec.name),
+                        expr.span.start..expr.span.end,
+                        detail,
+                    )
+                    .with_help("use a `pure` function instead"),
+                );
+            } else {
+                check_requires_expr(inner, task_names, file, diagnostics);
+                for arg in args {
+                    check_requires_expr(&arg.node.value, task_names, file, diagnostics);
+                }
+            }
+        }
         Expr::TryOr(a, b) => {
             diagnostics.push(
                 Diagnostic::warning(
+                    "W074",
                     file,
                     "requires clause uses `try...or` which wraps stochastic operations",
                     expr.span.start..expr.span.end,
@@ -108,6 +137,7 @@ fn check_requires_expr(
             if task_names.contains(&c.name.node) {
                 diagnostics.push(
                     Diagnostic::warning(
+                        "W075",
                         file,
                         format!(
                             "requires clause calls task `{}` which may be stochastic",
@@ -128,18 +158,17 @@ fn check_requires_expr(
                 check_requires_expr(p, task_names, file, diagnostics);
             }
         }
-        Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
+        Expr::BinOp(..) => {
+            crate::ast::walk_binop_operands(expr, &mut |child| {
+                check_requires_expr(child, task_names, file, diagnostics);
+            });
+        }
+        Expr::Index(a, b) => {
             check_requires_expr(a, task_names, file, diagnostics);
             check_requires_expr(b, task_names, file, diagnostics);
         }
         Expr::UnaryOp(_, a) | Expr::Paren(a) | Expr::FieldAccess(a, _) | Expr::GlobAccess(a) => {
             check_requires_expr(a, task_names, file, diagnostics);
-        }
-        Expr::MethodCall(inner, _, args) => {
-            check_requires_expr(inner, task_names, file, diagnostics);
-            for arg in args {
-                check_requires_expr(&arg.node.value, task_names, file, diagnostics);
-            }
         }
         Expr::Constructor(c) => {
             for arg in &c.args {
@@ -164,6 +193,7 @@ fn check_requires_expr(
         Expr::Find(_) => {
             diagnostics.push(
                 Diagnostic::warning(
+                    "W076",
                     file,
                     "requires clause uses `find` which queries runtime state",
                     expr.span.start..expr.span.end,
@@ -175,10 +205,35 @@ fn check_requires_expr(
         Expr::Exec(_) => {
             diagnostics.push(
                 Diagnostic::warning(
+                    "W077",
                     file,
                     "requires clause uses `exec` which runs an external process",
                     expr.span.start..expr.span.end,
                     "external processes are non-deterministic — preconditions should be deterministic",
+                )
+                .with_help("use a `pure` function instead"),
+            );
+        }
+        Expr::Command(_) | Expr::CommandMethod(_, _) | Expr::SessionMethod(_, _) => {
+            diagnostics.push(
+                Diagnostic::warning(
+                    "W078",
+                    file,
+                    "requires clause uses `command`/`session` which runs an external process",
+                    expr.span.start..expr.span.end,
+                    "external processes are non-deterministic — preconditions should be deterministic",
+                )
+                .with_help("use a `pure` function instead"),
+            );
+        }
+        Expr::Session(_) => {
+            diagnostics.push(
+                Diagnostic::warning(
+                    "W079",
+                    file,
+                    "requires clause uses `session` which delegates to an external agent",
+                    expr.span.start..expr.span.end,
+                    "external agent sessions are non-deterministic — preconditions should be deterministic",
                 )
                 .with_help("use a `pure` function instead"),
             );

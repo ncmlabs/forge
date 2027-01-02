@@ -1,0 +1,39 @@
+# Wake-created agent budget fixture (#624): worker retires, is re-created by
+# the lifecycle, and its Wake handler crosses the run budget beside an idle
+# sibling. The system must return the budget error.
+use
+  llm.reason
+
+event Init
+  n: Number
+
+event Idle
+  n: Number
+
+event Wake
+  n: Number
+
+agent worker
+  subscribe Init
+  subscribe Wake
+  on Init(n: Number)
+    retire
+  on Wake(n: Number)
+    result = reason "wake budget call"
+    say result
+    retire
+
+agent starter
+  on start
+    emit Init(n: 1)
+
+agent sibling
+  subscribe Idle
+  on Idle(n: Number)
+    say "idle"
+
+system wake_budget
+  use
+    w: worker
+    s: sibling
+    t: starter

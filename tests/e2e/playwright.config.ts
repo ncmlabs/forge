@@ -56,33 +56,39 @@ export default defineConfig({
 
   webServer: [
     {
-      command: 'cargo run -- serve examples/wiki/server.forge -s examples/wiki/shared.forge',
+      command: 'cargo run -- serve tests/fixtures/wiki/server.forge -s tests/fixtures/wiki/shared.forge',
       cwd: '../../',
       url: 'http://localhost:3000/home',
       reuseExistingServer: true,
       timeout: 120_000,
       env: {
-        ...(process.env.ANTHROPIC_API_KEY
+        // Real-LLM opt-in (#288): only forward the API key when the developer
+        // has explicitly set FORGE_LLM_LIVE=1. Otherwise force mock mode even
+        // if the key is present in the parent env.
+        ...(process.env.FORGE_LLM_LIVE === '1' && process.env.ANTHROPIC_API_KEY
           ? { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY }
           : { FORGE_MOCK: '1' }),
       },
     },
     {
-      command: 'cargo run -- serve examples/sentinel/server.forge -s examples/sentinel/shared.forge',
+      command: 'cargo run -- serve tests/fixtures/sentinel/server.forge -s tests/fixtures/sentinel/shared.forge',
       cwd: '../../',
       url: 'http://localhost:3001/dashboard',
       reuseExistingServer: true,
       timeout: 120_000,
       env: {
-        ...(process.env.ANTHROPIC_API_KEY
+        // Real-LLM opt-in (#288): only forward the API key when the developer
+        // has explicitly set FORGE_LLM_LIVE=1. Otherwise force mock mode even
+        // if the key is present in the parent env.
+        ...(process.env.FORGE_LLM_LIVE === '1' && process.env.ANTHROPIC_API_KEY
           ? { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY }
           : { FORGE_MOCK: '1' }),
       },
     },
     {
-      command: 'cargo run -- serve examples/observer/server.forge -s examples/observer/shared.forge',
+      command: 'cargo run -- serve tests/fixtures/observer/server.forge -s tests/fixtures/observer/shared.forge',
       cwd: '../../',
-      url: 'http://localhost:3002/static/index.html',
+      url: 'http://localhost:3002/__forge/inspect/agents',
       reuseExistingServer: true,
       timeout: 120_000,
     },

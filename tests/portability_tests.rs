@@ -13,8 +13,10 @@ fn sample_entry(content: &str, confidence: f32) -> KnowledgeEntry {
         id: uuid::Uuid::new_v4().to_string(),
         content: content.to_string(),
         source: KnowledgeSource::Direct,
-        confidence,
+        confidence: Some(confidence),
         category: None,
+        superseded_by: None,
+        project_id: None,
         created_at: chrono::Utc::now(),
         last_accessed: chrono::Utc::now(),
         access_count: 5,
@@ -46,16 +48,15 @@ fn export_import_round_trip() {
     let prepared = prepare_imported_entries(&loaded, 0.7);
 
     let store_path = tmp.path().join("imported").to_string_lossy().to_string();
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
-    let added = store.merge_imported(prepared);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+    let added = store.merge_imported(prepared).unwrap();
 
     assert_eq!(added, 2);
     assert_eq!(store.entry_count(), 2);
 
-    // Verify that the prepared entries had their confidence capped at 0.7
-    // (recall confidence is a TF-IDF relevance score, not the entry confidence)
+    // Prepared entries are capped at 0.7, so recall is never more confident.
     let result = store.recall("uncertain types FORGE", 1000);
-    assert!(result.confidence > 0.0);
+    assert!(matches!(result.confidence, Some(c) if c > 0.0));
 }
 
 #[test]
@@ -67,14 +68,14 @@ fn confidence_capping_works() {
     };
     let pkg = build_package("capper", "c-001", None, schema, entries);
     let prepared = prepare_imported_entries(&pkg, 0.5);
-    assert_eq!(prepared[0].confidence, 0.5);
+    assert_eq!(prepared[0].confidence, Some(0.5));
 }
 
 #[test]
 fn multi_import_merges_correctly() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("merged").to_string_lossy().to_string();
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
     let schema_a = AgentSchema {
         fields: vec![],
@@ -88,7 +89,7 @@ fn multi_import_merges_correctly() {
         vec![sample_entry("fact from A", 0.9)],
     );
     let prepared_a = prepare_imported_entries(&pkg_a, 0.7);
-    store.merge_imported(prepared_a);
+    store.merge_imported(prepared_a).unwrap();
 
     let schema_b = AgentSchema {
         fields: vec![],
@@ -105,7 +106,7 @@ fn multi_import_merges_correctly() {
         ],
     );
     let prepared_b = prepare_imported_entries(&pkg_b, 0.7);
-    let added = store.merge_imported(prepared_b);
+    let added = store.merge_imported(prepared_b).unwrap();
 
     assert_eq!(added, 1);
     assert_eq!(store.entry_count(), 2);

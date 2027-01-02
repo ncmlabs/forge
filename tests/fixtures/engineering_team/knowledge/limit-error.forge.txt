@@ -1,0 +1,10 @@
+# A recall with a result limit, which the grammar does not accept.
+# Stored as .txt because the example gate parses every checked-in .forge file.
+# Grammar: recall_expr = { "recall" ~ _s ~ string_arg } (grammar/forge.pest:807)
+task probe
+  needs q: Text
+  gives Text
+  do
+    prior = recall "{q}" limit 2
+    when prior.sure -> give "{prior}"
+    else -> give "none"

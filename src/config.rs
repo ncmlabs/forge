@@ -13,6 +13,16 @@ pub struct ForgeConfig {
     pub exec: Option<ExecConfig>,
     pub skills: Option<SkillsConfig>,
     pub embeddings: Option<EmbeddingsConfig>,
+    pub storage: Option<StorageConfig>,
+}
+
+/// Configuration for the unified persistent storage root (issue #253).
+///
+/// When set, all redb databases (agent memory, server state) open under
+/// `<root>/*.redb`. Resolved via precedence in `ForgeStorage::resolve_root`.
+#[derive(Debug, Deserialize, Clone)]
+pub struct StorageConfig {
+    pub root: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -20,33 +30,52 @@ pub struct ServerConfig {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub cors_origins: Option<Vec<String>>,
+    /// #485 — static file serving left core in v0.3. The table is still
+    /// deserialized so [`ForgeConfig::validate`] can reject it with a pointer
+    /// instead of silently ignoring it.
     #[serde(rename = "static")]
-    pub static_files: Option<StaticConfig>,
+    pub removed_static: Option<toml::Value>,
     /// HMAC secrets for webhook signature verification, keyed by endpoint name.
     /// Example: `webhook_secrets = { github_push = "my-secret" }`
     pub webhook_secrets: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct StaticConfig {
-    pub root: Option<String>,
-    pub prefix: Option<String>,
-}
-
-impl StaticConfig {
-    pub fn root_or_default(&self) -> &str {
-        self.root.as_deref().unwrap_or("static")
-    }
-
-    pub fn prefix_or_default(&self) -> &str {
-        self.prefix.as_deref().unwrap_or("/static")
-    }
-}
-
-#[derive(Debug, Deserialize, Clone)]
 pub struct SystemConfig {
     pub max_agents: Option<usize>,
     pub max_memory_mb: Option<usize>,
+    /// Per-agent event inbox capacity (#607). Positive integer; default 64.
+    #[serde(default, deserialize_with = "deserialize_inbox_capacity")]
+    pub inbox_capacity: Option<usize>,
+}
+
+impl SystemConfig {
+    pub fn inbox_capacity_or_default(&self) -> usize {
+        self.inbox_capacity
+            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
+    }
+}
+
+fn deserialize_inbox_capacity<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const MAX: usize = tokio::sync::Semaphore::MAX_PERMITS;
+    let invalid = |value: &dyn std::fmt::Display| {
+        serde::de::Error::custom(format!(
+            "[system] inbox_capacity must be an integer between 1 and {MAX} (got {value})"
+        ))
+    };
+    let value = <Option<toml::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(toml::Value::Integer(n)) => usize::try_from(n)
+            .ok()
+            .filter(|n| (1..=MAX).contains(n))
+            .map(Some)
+            .ok_or_else(|| invalid(&n)),
+        Some(other) => Err(invalid(&other)),
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -139,11 +168,105 @@ pub struct EmbeddingsConfig {
     pub cost_per_1k_tokens: Option<f32>,
 }
 
+/// One `[llm.routing]` entry (#503): either a single provider name — the
+/// pre-#503 form, `plan = "deepseek"` — or an ordered chain,
+/// `plan = ["deepseek", "glm"]`, tried primary-first.
+///
+/// Converted from a `toml::Value` by hand (#509): the previous `untagged`
+/// derive rejected anything else with "data did not match any variant of
+/// untagged enum RouteSpec" — an internal type name with no next step.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(try_from = "toml::Value")]
+pub enum RouteSpec {
+    One(String),
+    Chain(Vec<String>),
+}
+
+impl TryFrom<toml::Value> for RouteSpec {
+    type Error = String;
+
+    fn try_from(value: toml::Value) -> Result<Self, Self::Error> {
+        match value {
+            toml::Value::String(name) => Ok(RouteSpec::One(name)),
+            toml::Value::Array(items) => {
+                let mut names = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        toml::Value::String(name) => names.push(name),
+                        other => {
+                            let found = format!("array of {}", other.type_str());
+                            return Err(route_value_error(&found));
+                        }
+                    }
+                }
+                Ok(RouteSpec::Chain(names))
+            }
+            other => Err(route_value_error(other.type_str())),
+        }
+    }
+}
+
+/// #509 — the single phrasing for every rejected `[llm.routing]` value.
+fn route_value_error(found: &str) -> String {
+    format!("must be a provider name or a list of provider names (got {found})")
+}
+
+impl RouteSpec {
+    /// Providers to try, in order. Empty chains are rejected at registry
+    /// startup (`ProviderRegistry::from_config`), which owns the startup
+    /// error type.
+    pub fn providers(&self) -> Vec<String> {
+        match self {
+            RouteSpec::One(name) => vec![name.clone()],
+            RouteSpec::Chain(chain) => chain.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct LLMConfig {
     pub default: String,
-    pub routing: Option<HashMap<String, String>>,
+    #[serde(default, deserialize_with = "deserialize_routing")]
+    pub routing: Option<HashMap<String, RouteSpec>>,
     pub budget: Option<BudgetConfig>,
+}
+
+/// #509 — deserialize `[llm.routing]` entry by entry so a value of the wrong
+/// shape names its phase. toml's span lands on the `[llm.routing]` table
+/// header, not on the offending `plan = 7` line, so the phase name is
+/// prepended here instead of being read off the parser's snippet.
+fn deserialize_routing<'de, D>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, RouteSpec>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct RoutingVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RoutingVisitor {
+        type Value = HashMap<String, RouteSpec>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a table of phase = provider name or [provider names]")
+        }
+
+        fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut routing = HashMap::new();
+            while let Some(phase) = map.next_key::<String>()? {
+                let value = map.next_value::<toml::Value>()?;
+                let spec = RouteSpec::try_from(value).map_err(|e| {
+                    serde::de::Error::custom(format!("[llm.routing] phase '{phase}' {e}"))
+                })?;
+                routing.insert(phase, spec);
+            }
+            Ok(routing)
+        }
+    }
+
+    deserializer.deserialize_map(RoutingVisitor).map(Some)
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -164,6 +287,12 @@ pub struct ProviderConfig {
     pub capabilities: Option<CapabilityOverride>,
     pub headers: Option<HashMap<String, String>>,
     pub timeout_secs: Option<u64>,
+    /// Ask an OpenAI-compatible provider for token probabilities (#814).
+    /// `None` asks by default; `false` leaves the field out.
+    pub logprobs: Option<bool>,
+    /// Number used only for answers of this provider whose confidence is
+    /// unknown (#814). Never replaces a measured value.
+    pub assumed_confidence: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -176,6 +305,55 @@ pub struct CapabilityOverride {
 }
 
 impl ForgeConfig {
+    /// Whether mock was explicitly selected by `FORGE_MOCK=1` or
+    /// `FORGE_PROVIDER=mock` (#447).
+    fn explicit_mock_selected() -> bool {
+        std::env::var("FORGE_MOCK")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+            || std::env::var("FORGE_PROVIDER")
+                .map(|v| v == "mock")
+                .unwrap_or(false)
+    }
+
+    /// Startup configuration resolution for compiled binaries: use a
+    /// discoverable disk config, otherwise the embedded TOML, then apply the
+    /// environment overrides exactly once to that chosen config. Validation
+    /// errors propagate instead of silently falling back to mock.
+    pub fn resolve_for_binary(embedded: Option<&str>) -> Result<Self, ConfigError> {
+        if let Some(path) = Self::resolve_path()? {
+            let config = Self::load(&path)?;
+            return Self::apply_env_overrides(config);
+        }
+        if let Some(toml_str) = embedded {
+            let config = Self::from_toml_str(toml_str)?;
+            return Self::apply_env_overrides(config);
+        }
+        eprintln!("warning: no configuration found; falling back to mock provider config");
+        Self::apply_env_overrides(Self::default_mock_config())
+    }
+
+    /// Build the run's shared cost tracker from the validated `[llm.budget]`
+    /// section (after `FORGE_BUDGET` overrides). No configured limit keeps the
+    /// tracker unlimited, matching the pre-#602 behaviour.
+    pub fn cost_tracker(&self) -> crate::llm::cost_tracker::CostTracker {
+        match self.llm.budget.as_ref() {
+            Some(budget) => crate::llm::cost_tracker::CostTracker::new(
+                budget.max_cost_usd,
+                budget.alert_at_pct.unwrap_or(100),
+            ),
+            None => crate::llm::cost_tracker::CostTracker::new(None, 100),
+        }
+    }
+
+    /// Per-agent event inbox capacity from `[system] inbox_capacity`.
+    pub fn inbox_capacity(&self) -> usize {
+        self.system
+            .as_ref()
+            .map(SystemConfig::inbox_capacity_or_default)
+            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
+    }
+
     /// Parse a ForgeConfig from a TOML string (used by embedded configs in built binaries).
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
         let config: ForgeConfig =
@@ -187,48 +365,99 @@ impl ForgeConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| ConfigError::FileNotFound(path.display().to_string(), e.to_string()))?;
-        let config: ForgeConfig =
-            toml::from_str(&content).map_err(|e| ConfigError::ParseError(e.to_string()))?;
-        config.validate()?;
+        let invalid = |source: ConfigError| match source {
+            // Keep the #485 removal message verbatim; its CLI contract test
+            // asserts the exact text even when the config came from FORGE_CONFIG.
+            ConfigError::StaticRemoved => ConfigError::StaticRemoved,
+            other => ConfigError::InvalidConfig {
+                path: path.display().to_string(),
+                source: Box::new(other),
+            },
+        };
+        let config: ForgeConfig = toml::from_str(&content)
+            .map_err(|e| invalid(ConfigError::ParseError(e.to_string())))?;
+        config.validate().map_err(invalid)?;
         Ok(config)
     }
 
-    /// Resolve the config file path that would be used by `load_or_default`.
-    pub fn resolve_path() -> Option<std::path::PathBuf> {
-        if let Ok(path) = std::env::var("FORGE_CONFIG") {
+    /// Resolve the config file path that would be used by
+    /// `try_load_or_default` / `load_or_default`.
+    pub fn resolve_path() -> Result<Option<std::path::PathBuf>, ConfigError> {
+        // 1. Explicit override
+        if let Some(path) = std::env::var_os("FORGE_CONFIG") {
             let p = std::path::PathBuf::from(path);
             if p.exists() {
-                return Some(p);
+                return Ok(Some(p));
+            }
+            if !Self::explicit_mock_selected() {
+                return Err(ConfigError::FileNotFound(
+                    p.display().to_string(),
+                    "FORGE_* config override points to a missing file".to_string(),
+                ));
             }
         }
+        // 2. App-specific config (set by wrapper scripts for installed apps)
+        if let Ok(path) = std::env::var("FORGE_APP_CONFIG") {
+            let p = std::path::PathBuf::from(path);
+            if p.exists() {
+                return Ok(Some(p));
+            }
+        }
+        // 3. Local config, then home config
         let search_paths = [
             Some(std::path::PathBuf::from("forge.config.toml")),
             dirs::home_dir().map(|d| d.join(".forge/config.toml")),
         ];
         for path in search_paths.iter().flatten() {
             if path.exists() {
-                return Some(path.clone());
+                return Ok(Some(path.clone()));
             }
         }
-        None
+        Ok(None)
     }
 
-    pub fn load_or_default() -> Self {
-        let quiet = std::env::var("FORGE_LOG_LEVEL")
-            .map(|v| v == "quiet")
-            .unwrap_or(false);
-        let explicit_mock = std::env::var("FORGE_MOCK")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+    /// Load config with the #447 no-silent-fallback contract:
+    ///
+    /// - A resolvable config file (env override / cwd / ~/.forge) always
+    ///   wins and is returned as-is.
+    /// - A config file that exists but fails to parse/load is a hard error —
+    ///   a broken production config must never degrade to mock.
+    /// - No config file at all falls back to mock **only when mock is
+    ///   explicitly selected** (`FORGE_MOCK=1` or `FORGE_PROVIDER=mock`);
+    ///   otherwise it is a hard error naming the searched paths, so a
+    ///   broken launch can never print `mock response` and look like a
+    ///   successful real-provider run.
+    pub fn try_load_or_default() -> Result<Self, ConfigError> {
+        let explicit_mock = Self::explicit_mock_selected();
 
-        // Check env override for config path
-        if let Ok(path) = std::env::var("FORGE_CONFIG") {
-            if let Ok(config) = Self::load(Path::new(&path)) {
-                return Self::apply_env_overrides(config);
+        // 1. Explicit env-override config path. Only FORGE_CONFIG accepts
+        // non-Unicode values; FORGE_APP_CONFIG keeps the existing lookup.
+        let override_path = match std::env::var_os("FORGE_CONFIG") {
+            Some(path) => Some(std::path::PathBuf::from(path)),
+            None => std::env::var("FORGE_APP_CONFIG")
+                .ok()
+                .map(std::path::PathBuf::from),
+        };
+        if let Some(path) = override_path {
+            // A pinned env path that does not exist is a hard error in
+            // production; only fall back to mock when explicitly asked.
+            if !path.exists() {
+                if !explicit_mock {
+                    return Err(ConfigError::FileNotFound(
+                        path.display().to_string(),
+                        "FORGE_* config override points to a missing file".to_string(),
+                    ));
+                }
+            } else {
+                match Self::load(&path) {
+                    Ok(config) => return Self::apply_env_overrides(config),
+                    Err(e) if !explicit_mock => return Err(e),
+                    Err(_) => {}
+                }
             }
         }
 
-        // Search standard paths
+        // 2. Standard search paths
         let search_paths = [
             Some(std::path::PathBuf::from("forge.config.toml")),
             dirs::home_dir().map(|d| d.join(".forge/config.toml")),
@@ -238,18 +467,53 @@ impl ForgeConfig {
                 if let Ok(config) = Self::load(path) {
                     return Self::apply_env_overrides(config);
                 }
+                // parse failure on an existing standard-path config: hard
+                // error (production config is broken — surface it).
+                return Self::load(path);
             }
         }
 
-        if !quiet && !explicit_mock {
-            eprintln!("warning: no forge.config.toml found, using mock provider");
-            eprintln!("  hint: create forge.config.toml or set FORGE_CONFIG=/path/to/config.toml");
+        // 3. No config anywhere: mock fallback ONLY on explicit selection.
+        if explicit_mock {
+            return Self::apply_env_overrides(Self::default_mock_config());
         }
 
-        Self::apply_env_overrides(Self::default_mock_config())
+        Err(ConfigError::NoConfigurationFound {
+            hint: "set FORGE_MOCK=1 (or FORGE_PROVIDER=mock) to explicitly select the mock provider, or point FORGE_CONFIG at a forge.config.toml"
+                .to_string(),
+        })
     }
 
-    fn apply_env_overrides(mut config: ForgeConfig) -> ForgeConfig {
+    /// Legacy alias kept for ambient subcommands (cost estimate, wake secret
+    /// management) that can run without LLM resolution. Production agent
+    /// entrypoints (check/run/serve/send) must use [`Self::try_load_or_default`]
+    /// so broken launches hard-error instead of silently running on mock (#447).
+    /// One documented exception: `check` treats *no configuration found* as a
+    /// config with no skills, because it contacts no provider at all; a config
+    /// that exists but fails to load is still an error there (#495).
+    pub fn load_or_default() -> Result<Self, ConfigError> {
+        match Self::try_load_or_default() {
+            Ok(config) => Ok(config),
+            Err(e) if std::env::var_os("FORGE_CONFIG").is_some() => Err(e),
+            Err(e) => {
+                // Preserve the historical ambient behavior for non-LLM
+                // subcommands but be LOUD about it.
+                eprintln!("warning: falling back to mock provider config: {e}");
+                Self::apply_env_overrides(Self::default_mock_config())
+            }
+        }
+    }
+
+    /// Apply the `FORGE_*` environment overrides to an already-loaded config.
+    /// Public so the #606 fixture-replay fallback lands on the same path as
+    /// every other load, rather than skipping these checks.
+    pub fn apply_env_overrides(mut config: ForgeConfig) -> Result<ForgeConfig, ConfigError> {
+        // FORGE_STATIC_ROOT left core with static file serving (#485). A stale
+        // variable must fail every loading path, never be silently ignored.
+        if std::env::var_os("FORGE_STATIC_ROOT").is_some() {
+            return Err(ConfigError::StaticRootRemoved);
+        }
+
         config.resolve_env_vars();
 
         // FORGE_MOCK=1 or FORGE_PROVIDER=mock
@@ -270,6 +534,8 @@ impl ForgeConfig {
                         capabilities: None,
                         headers: None,
                         timeout_secs: None,
+                        logprobs: None,
+                        assumed_confidence: None,
                     },
                 );
             }
@@ -283,7 +549,7 @@ impl ForgeConfig {
                 host: None,
                 port: None,
                 cors_origins: None,
-                static_files: None,
+                removed_static: None,
                 webhook_secrets: None,
             });
             server.host = Some(host);
@@ -294,27 +560,11 @@ impl ForgeConfig {
                     host: None,
                     port: None,
                     cors_origins: None,
-                    static_files: None,
+                    removed_static: None,
                     webhook_secrets: None,
                 });
                 server.port = Some(val);
             }
-        }
-
-        // FORGE_STATIC_ROOT override
-        if let Ok(root) = std::env::var("FORGE_STATIC_ROOT") {
-            let server = config.server.get_or_insert(ServerConfig {
-                host: None,
-                port: None,
-                cors_origins: None,
-                static_files: None,
-                webhook_secrets: None,
-            });
-            let static_cfg = server.static_files.get_or_insert(StaticConfig {
-                root: None,
-                prefix: None,
-            });
-            static_cfg.root = Some(root);
         }
 
         // FORGE_MAX_AGENTS override
@@ -323,6 +573,7 @@ impl ForgeConfig {
                 let system = config.system.get_or_insert(SystemConfig {
                     max_agents: None,
                     max_memory_mb: None,
+                    inbox_capacity: None,
                 });
                 system.max_agents = Some(n);
             }
@@ -330,20 +581,38 @@ impl ForgeConfig {
 
         // FORGE_BUDGET override
         if let Ok(budget) = std::env::var("FORGE_BUDGET") {
-            if let Ok(val) = budget.parse::<f32>() {
-                let budget_config = config.llm.budget.get_or_insert(BudgetConfig {
-                    max_cost_usd: None,
-                    max_total_tokens: None,
-                    alert_at_pct: None,
+            let val = budget
+                .parse::<f32>()
+                .map_err(|_| ConfigError::InvalidBudget {
+                    field: "FORGE_BUDGET (max_cost_usd)".to_string(),
+                    value: budget.clone(),
+                })?;
+            if !val.is_finite() || val < 0.0 {
+                return Err(ConfigError::InvalidBudget {
+                    field: "FORGE_BUDGET (max_cost_usd)".to_string(),
+                    value: budget,
                 });
-                budget_config.max_cost_usd = Some(val);
             }
+            let budget_config = config.llm.budget.get_or_insert(BudgetConfig {
+                max_cost_usd: None,
+                max_total_tokens: None,
+                alert_at_pct: None,
+            });
+            budget_config.max_cost_usd = Some(val);
         }
 
-        config
+        config.validate_budget()?;
+        Ok(config)
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        if self
+            .server
+            .as_ref()
+            .is_some_and(|server| server.removed_static.is_some())
+        {
+            return Err(ConfigError::StaticRemoved);
+        }
         if !self.providers.contains_key(&self.llm.default) {
             return Err(ConfigError::UnknownProvider(format!(
                 "default provider '{}' not defined in [providers]",
@@ -351,6 +620,71 @@ impl ForgeConfig {
             )));
         }
         self.check_fallback_cycles()?;
+        self.validate_budget()?;
+        self.validate_costs()?;
+        self.validate_confidence()?;
+        Ok(())
+    }
+
+    fn validate_confidence(&self) -> Result<(), ConfigError> {
+        let mut names: Vec<&String> = self.providers.keys().collect();
+        names.sort();
+        for name in names {
+            if let Some(value) = self.providers[name].assumed_confidence {
+                if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                    return Err(ConfigError::InvalidConfidence {
+                        provider: name.clone(),
+                        value: value.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_costs(&self) -> Result<(), ConfigError> {
+        for (name, provider) in &self.providers {
+            if let Some(caps) = provider.capabilities.as_ref() {
+                for (field, value) in [
+                    ("cost_per_1k_input", caps.cost_per_1k_input),
+                    ("cost_per_1k_output", caps.cost_per_1k_output),
+                ] {
+                    if let Some(value) = value {
+                        if !value.is_finite() || value < 0.0 {
+                            return Err(ConfigError::InvalidCost {
+                                field: format!("[providers.{name}.capabilities].{field}"),
+                                value: value.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(embeddings) = self.embeddings.as_ref() {
+            if let Some(value) = embeddings.cost_per_1k_tokens {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(ConfigError::InvalidCost {
+                        field: "[embeddings].cost_per_1k_tokens".to_string(),
+                        value: value.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_budget(&self) -> Result<(), ConfigError> {
+        let Some(budget) = self.llm.budget.as_ref() else {
+            return Ok(());
+        };
+        if let Some(value) = budget.max_cost_usd {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ConfigError::InvalidBudget {
+                    field: "[llm.budget].max_cost_usd".to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -377,6 +711,12 @@ impl ForgeConfig {
             if let Some(url) = &config.base_url {
                 config.base_url = Some(expand_env_var(url));
             }
+            // #432: model names get the same treatment so deploy-specific
+            // model selection can live outside committed config files
+            // (e.g. model = "${MODEL_NAME}").
+            if let Some(model) = &config.model {
+                config.model = Some(expand_env_var(model));
+            }
         }
         if let Some(ref mut web) = self.web {
             if let Some(key) = &web.search_api_key {
@@ -401,6 +741,8 @@ impl ForgeConfig {
                 capabilities: None,
                 headers: None,
                 timeout_secs: None,
+                logprobs: None,
+                assumed_confidence: None,
             },
         );
         Self {
@@ -416,6 +758,7 @@ impl ForgeConfig {
             exec: None,
             skills: None,
             embeddings: None,
+            storage: None,
         }
     }
 }
@@ -438,10 +781,42 @@ pub enum ConfigError {
     FileNotFound(String, String),
     #[error("config parse error: {0}")]
     ParseError(String),
+    /// #625: a config file exists but failed to parse or validate; naming the
+    /// file lets an explicit `FORGE_CONFIG` override be traced to its path.
+    #[error("config file '{path}' is invalid: {source}")]
+    InvalidConfig {
+        path: String,
+        #[source]
+        source: Box<ConfigError>,
+    },
     #[error("unknown provider: {0}")]
     UnknownProvider(String),
     #[error("circular fallback chain starting at '{0}'")]
     CircularFallback(String),
+    /// #602: a configured budget limit must be finite and non-negative.
+    #[error("invalid {field}: must be a finite number >= 0 (got '{value}')")]
+    InvalidBudget { field: String, value: String },
+    /// #602: configured per-1k-token prices must be finite and non-negative.
+    #[error("invalid {field}: must be a finite number >= 0 (got '{value}')")]
+    InvalidCost { field: String, value: String },
+    /// #814: `assumed_confidence` must be a finite number in 0..1.
+    #[error(
+        "invalid [providers.{provider}].assumed_confidence: must be a finite number between 0 and 1 (got '{value}')"
+    )]
+    InvalidConfidence { provider: String, value: String },
+    /// #485: `[server.static]` left core with static file serving.
+    #[error("`[server.static]` was removed in v0.3: serve static files from the app or a web server (see CHANGELOG, #485)")]
+    StaticRemoved,
+    /// #485: the `FORGE_STATIC_ROOT` env override left core with the same.
+    #[error("`FORGE_STATIC_ROOT` was removed in v0.3: serve static files from the app or a web server (see CHANGELOG, #485)")]
+    StaticRootRemoved,
+    /// #447: no config file found and mock was not explicitly selected.
+    /// Production runs must hard-error rather than silently degrade to the
+    /// mock provider (indistinguishable `mock response` output).
+    #[error(
+        "no forge.config.toml found — refusing to silently fall back to the mock provider ({hint})"
+    )]
+    NoConfigurationFound { hint: String },
 }
 
 #[cfg(test)]
@@ -454,6 +829,52 @@ mod tests {
         assert_eq!(config.llm.default, "mock");
         assert!(config.providers.contains_key("mock"));
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn config_rejects_non_finite_and_negative_costs() {
+        for value in ["nan", "inf", "-inf", "-1.0"] {
+            for field in ["cost_per_1k_input", "cost_per_1k_output"] {
+                let toml_str = format!(
+                    r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+
+[providers.mock.capabilities]
+{field} = {value}
+"#
+                );
+                let err = ForgeConfig::from_toml_str(&toml_str)
+                    .expect_err("invalid provider cost must be rejected");
+                assert!(
+                    err.to_string().contains(field),
+                    "error must name {field}: {err}"
+                );
+            }
+        }
+
+        for value in ["nan", "inf", "-1.0"] {
+            let toml_str = format!(
+                r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+
+[embeddings]
+provider = "mock"
+cost_per_1k_tokens = {value}
+"#
+            );
+            let err = ForgeConfig::from_toml_str(&toml_str)
+                .expect_err("invalid embedding cost must be rejected");
+            assert!(
+                err.to_string().contains("cost_per_1k_tokens"),
+                "error must name cost_per_1k_tokens: {err}"
+            );
+        }
     }
 
     #[test]
@@ -471,6 +892,7 @@ mod tests {
             exec: None,
             skills: None,
             embeddings: None,
+            storage: None,
         };
         assert!(matches!(
             config.validate(),
@@ -492,6 +914,8 @@ mod tests {
                 capabilities: None,
                 headers: None,
                 timeout_secs: None,
+                logprobs: None,
+                assumed_confidence: None,
             },
         );
         providers.insert(
@@ -505,6 +929,8 @@ mod tests {
                 capabilities: None,
                 headers: None,
                 timeout_secs: None,
+                logprobs: None,
+                assumed_confidence: None,
             },
         );
         let config = ForgeConfig {
@@ -520,6 +946,7 @@ mod tests {
             exec: None,
             skills: None,
             embeddings: None,
+            storage: None,
         };
         assert!(matches!(
             config.validate(),
@@ -540,6 +967,48 @@ mod tests {
     }
 
     #[test]
+    fn expand_env_var_model_field() {
+        // #432: ProviderConfig.model supports env expansion like api_key/base_url
+        std::env::set_var("FORGE_TEST_MODEL_9", "my/provider-model");
+        let toml = r#"
+[llm]
+default = "remote"
+
+[providers.remote]
+type = "openai-compat"
+model = "${FORGE_TEST_MODEL_9}"
+api_key = "${FORGE_TEST_KEY_MISSING_OK}"
+"#;
+        let mut config = ForgeConfig::from_toml_str(toml).expect("parse ok");
+        config.resolve_env_vars();
+        assert_eq!(
+            config.providers["remote"].model.as_deref(),
+            Some("my/provider-model"),
+            "model must be expanded from the environment"
+        );
+        std::env::remove_var("FORGE_TEST_MODEL_9");
+    }
+
+    #[test]
+    fn expand_env_var_model_literal_passthrough() {
+        // #432 acceptance: literal model names still work unchanged
+        let toml = r#"
+[llm]
+default = "remote"
+
+[providers.remote]
+type = "openai-compat"
+model = "gpt-4o-mini"
+"#;
+        let mut config = ForgeConfig::from_toml_str(toml).expect("parse ok");
+        config.resolve_env_vars();
+        assert_eq!(
+            config.providers["remote"].model.as_deref(),
+            Some("gpt-4o-mini")
+        );
+    }
+
+    #[test]
     fn parse_toml_config() {
         let toml_str = r#"
 [llm]
@@ -556,7 +1025,9 @@ model = "mock-model"
     }
 
     #[test]
-    fn parse_toml_with_static_config() {
+    fn server_static_table_is_rejected_with_a_pointer() {
+        // #485 — static file serving left core in v0.3, so an old config must
+        // fail loudly instead of silently serving nothing.
         let toml_str = r#"
 [llm]
 default = "mock"
@@ -568,20 +1039,129 @@ type = "mock"
 root = "public"
 prefix = "/assets"
 "#;
-        let config: ForgeConfig = toml::from_str(toml_str).unwrap();
-        let static_cfg = config.server.unwrap().static_files.unwrap();
-        assert_eq!(static_cfg.root_or_default(), "public");
-        assert_eq!(static_cfg.prefix_or_default(), "/assets");
+        let err = ForgeConfig::from_toml_str(toml_str).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`[server.static]` was removed in v0.3: serve static files from the app or a web server (see CHANGELOG, #485)"
+        );
     }
 
     #[test]
-    fn static_config_defaults() {
-        let cfg = StaticConfig {
-            root: None,
-            prefix: None,
-        };
-        assert_eq!(cfg.root_or_default(), "static");
-        assert_eq!(cfg.prefix_or_default(), "/static");
+    fn forge_static_root_env_var_is_rejected() {
+        // #485 — the env override left core with static file serving. A stale
+        // variable must fail config loading, not be silently ignored.
+        let dir = std::env::temp_dir().join("forge_config_static_root_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("forge.config.toml");
+        std::fs::write(
+            &path,
+            "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n",
+        )
+        .unwrap();
+
+        std::env::set_var("FORGE_CONFIG", &path);
+        std::env::set_var("FORGE_STATIC_ROOT", "static");
+        let result = ForgeConfig::try_load_or_default();
+        // Clear the env before asserting so a failure cannot leak the vars
+        // into the other tests sharing this process.
+        std::env::remove_var("FORGE_STATIC_ROOT");
+        std::env::remove_var("FORGE_CONFIG");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            result.expect_err("stale FORGE_STATIC_ROOT must fail config loading").to_string(),
+            "`FORGE_STATIC_ROOT` was removed in v0.3: serve static files from the app or a web server (see CHANGELOG, #485)"
+        );
+    }
+
+    // ── #503 — [llm.routing] string and chain forms ────────────────────
+
+    #[test]
+    fn routing_parses_string_form() {
+        let toml_str = r#"
+[llm]
+default = "deepseek"
+
+[llm.routing]
+plan = "deepseek"
+
+[providers.deepseek]
+type = "mock"
+"#;
+        let config: ForgeConfig = toml::from_str(toml_str).unwrap();
+        let routing = config.llm.routing.expect("routing present");
+        assert_eq!(routing["plan"].providers(), vec!["deepseek".to_string()]);
+    }
+
+    #[test]
+    fn routing_parses_chain_form() {
+        let toml_str = r#"
+[llm]
+default = "deepseek"
+
+[llm.routing]
+plan = ["deepseek", "glm"]
+implement = "deepseek"
+
+[providers.deepseek]
+type = "mock"
+
+[providers.glm]
+type = "mock"
+"#;
+        let config: ForgeConfig = toml::from_str(toml_str).unwrap();
+        let routing = config.llm.routing.expect("routing present");
+        assert_eq!(
+            routing["plan"].providers(),
+            vec!["deepseek".to_string(), "glm".to_string()]
+        );
+        // Mixed table: the single-string form still resolves to a one-step
+        // chain, so pre-#503 configs keep working unchanged.
+        assert_eq!(
+            routing["implement"].providers(),
+            vec!["deepseek".to_string()]
+        );
+    }
+
+    // ── #509 — invalid [llm.routing] values name the phase and the fix ──
+
+    /// Load a config whose `[llm.routing]` body is `body` and return the error.
+    fn routing_error(body: &str) -> String {
+        let toml_str = format!(
+            "[llm]\ndefault = \"mock\"\n\n[llm.routing]\n{body}\n\n[providers.mock]\ntype = \"mock\"\n"
+        );
+        ForgeConfig::from_toml_str(&toml_str)
+            .expect_err("invalid [llm.routing] value must fail config load")
+            .to_string()
+    }
+
+    fn assert_routing_error(body: &str, got: &str) {
+        let err = routing_error(body);
+        // The key path and the phase, not just toml's rendering of the value.
+        assert!(err.contains("llm.routing"), "{body}: {err}");
+        assert!(err.contains("phase 'plan'"), "{body}: {err}");
+        assert!(
+            err.contains("must be a provider name or a list of provider names"),
+            "{body}: {err}"
+        );
+        assert!(err.contains(got), "{body}: {err}");
+        // The #508 form leaked serde's internal type name instead.
+        assert!(!err.contains("untagged enum"), "{body}: {err}");
+    }
+
+    #[test]
+    fn routing_rejects_integer_value() {
+        assert_routing_error("plan = 7", "(got integer)");
+    }
+
+    #[test]
+    fn routing_rejects_table_value() {
+        assert_routing_error("plan = { a = 1 }", "(got table)");
+    }
+
+    #[test]
+    fn routing_rejects_non_string_chain_entries() {
+        assert_routing_error("plan = [1, 2]", "(got array of integer)");
     }
 
     #[test]

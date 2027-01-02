@@ -1,0 +1,66 @@
+# Warden escalation ladder (#584, #603). The worker always crashes: the warden
+# restarts it once (rung 1), then escalates and removes it from supervision
+# (rung 2). The coordinator dispatches the first attempt from `Boot` and every
+# later attempt from `WardenRestarted`; it retires when `WardenEscalated`
+# arrives rather than inferring recovery from failures or a second `Boot`.
+# The replacement's `on start` emits `Boot` again, which must not dispatch.
+# `say` only the agent name, cause, retry_count and terminal flag: instance ids
+# are never printed, and the order between a replacement's `on start` and
+# `WardenRestarted` is not guaranteed, so the second `Boot` prints nothing.
+
+event Work
+  attempt: Number
+
+event Boot
+  attempt: Number
+
+event Failed
+  attempt: Number
+
+agent coordinator
+  memory
+    dispatches: Number
+  subscribe Boot
+  subscribe WardenRestarted
+  subscribe WardenEscalated
+  on Boot(attempt: Number)
+    if memory.dispatches == 0
+      memory.dispatches = memory.dispatches + 1
+      emit Work(attempt: memory.dispatches)
+      say "dispatch={memory.dispatches}"
+  on WardenRestarted(agent_name: Text, cause: Text, retry_count: Number)
+    say "restarted agent={agent_name} cause={cause} retry_count={retry_count}"
+    memory.dispatches = memory.dispatches + 1
+    emit Work(attempt: memory.dispatches)
+    say "dispatch={memory.dispatches}"
+  on WardenEscalated(agent_name: Text, cause: Text, retry_count: Number, terminal: Bool)
+    say "escalated agent={agent_name} cause={cause} retry_count={retry_count} terminal={terminal}"
+    retire
+
+agent worker
+  subscribe Work
+  subscribe Failed
+  on start
+    emit Boot(attempt: 1)
+  on Work(attempt: Number)
+    emit Failed(attempt: attempt)
+  on Failed(attempt: Number)
+    requires attempt < 0 on fail: crash
+    say "worker=finished"
+
+warden foreman
+  manages [worker]
+  on crash: restart, self
+    after 2: escalate
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+    after 2: escalate
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+    after 2: escalate
+
+system ladder
+  use
+    coord: coordinator
+    work: worker

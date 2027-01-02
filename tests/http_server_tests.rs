@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use forge::config::{ServerConfig, StaticConfig};
+use forge::config::ServerConfig;
 use forge::llm::registry::ProviderRegistry;
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::http_server::ForgeServer;
@@ -21,29 +21,11 @@ fn parse_and_build(source: &str) -> TaskExecutor {
 
 /// Spawn a server on a random port and return the base URL.
 async fn spawn_server(source: &str) -> String {
-    let executor = parse_and_build(source);
-    let server = ForgeServer::new(executor, None);
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind failed");
-    let port = listener.local_addr().unwrap().port();
-
-    tokio::spawn(async move {
-        server
-            .run_on_listener(listener)
-            .await
-            .expect("server failed");
-    });
-
-    // Give the server a moment to start
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    format!("http://127.0.0.1:{port}")
+    spawn_server_with(source, None).await
 }
 
-/// Spawn a server with custom config on a random port and return the base URL.
-async fn spawn_server_with_config(source: &str, config: Option<&ServerConfig>) -> String {
+/// Spawn a server with an explicit `ServerConfig` on a random port.
+async fn spawn_server_with(source: &str, config: Option<&ServerConfig>) -> String {
     let executor = parse_and_build(source);
     let server = ForgeServer::new(executor, config);
 
@@ -59,33 +41,7 @@ async fn spawn_server_with_config(source: &str, config: Option<&ServerConfig>) -
             .expect("server failed");
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    format!("http://127.0.0.1:{port}")
-}
-
-/// Spawn a server with config attached to executor (for asset() tests).
-async fn spawn_server_with_full_config(
-    source: &str,
-    forge_config: forge::config::ForgeConfig,
-) -> String {
-    let program = forge::parser::parse(source).expect("parse failed");
-    let executor =
-        TaskExecutor::new(program, mock_registry(), None).with_config(forge_config.clone());
-    let server = ForgeServer::new(executor, forge_config.server.as_ref());
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind failed");
-    let port = listener.local_addr().unwrap().port();
-
-    tokio::spawn(async move {
-        server
-            .run_on_listener(listener)
-            .await
-            .expect("server failed");
-    });
-
+    // Give the server a moment to start
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     format!("http://127.0.0.1:{port}")
@@ -133,6 +89,69 @@ async fn post_endpoint_with_json_body() {
 }
 
 #[tokio::test]
+async fn text_endpoint_interpolation_is_unchanged() {
+    // #485: with the Html type gone there is no escape pass left; a `{expr}`
+    // interpolation in a Text endpoint inserts the value verbatim.
+    let source = r#"#! boundary: server
+
+endpoint page(name: Text) -> Text
+  give "Hello, {name}!"
+"#;
+    let base = spawn_server(source).await;
+    let resp = reqwest::get(format!("{base}/page?name=<b>Ada</b>"))
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(ct, "text/plain");
+    assert_eq!(resp.text().await.unwrap(), "Hello, <b>Ada</b>!");
+}
+
+const API_TYPED_SERVER: &str = r#"#! boundary: server
+
+type TypedPayload
+  score: Number
+  first: Text
+  enabled: Bool
+
+endpoint api_typed(score: Number, items: Text[], enabled: Bool) -> TypedPayload
+  give TypedPayload(score: score + 1, first: items[0], enabled: enabled)
+"#;
+
+#[tokio::test]
+async fn api_route_maps_to_prefixed_endpoint_and_preserves_json_types() {
+    let base = spawn_server(API_TYPED_SERVER).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/typed"))
+        .json(&serde_json::json!({
+            "score": 41,
+            "items": ["alpha", "beta"],
+            "enabled": true
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(ct, "application/json");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["score"], 42.0);
+    assert_eq!(body["first"], "alpha");
+    assert_eq!(body["enabled"], true);
+}
+
+#[tokio::test]
 async fn unknown_route_returns_404() {
     let base = spawn_server(HELLO_SERVER).await;
     let resp = reqwest::get(format!("{base}/nonexistent"))
@@ -159,6 +178,61 @@ async fn endpoint_with_no_params() {
 }
 
 #[tokio::test]
+async fn post_json_empty_and_whitespace_bodies_reach_the_endpoint_without_params() {
+    let base = spawn_server(NO_PARAMS_SERVER).await;
+    let client = reqwest::Client::new();
+    for body in ["", "   \n\t "] {
+        let resp = client
+            .post(format!("{base}/ping"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .expect("request failed");
+        assert_eq!(resp.status(), 200, "body {body:?} must not be a 400");
+        assert_eq!(resp.text().await.unwrap(), "pong");
+    }
+}
+
+#[tokio::test]
+async fn post_json_broken_or_too_deep_body_is_400() {
+    let base = spawn_server(NO_PARAMS_SERVER).await;
+    let client = reqwest::Client::new();
+    for body in [
+        "{not json",
+        &format!("{}1{}", "[".repeat(500), "]".repeat(500)),
+    ] {
+        let resp = client
+            .post(format!("{base}/ping"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("request failed");
+        assert_eq!(resp.status(), 400, "body starting {body:?} must be 400");
+    }
+    // The server is still alive afterwards.
+    let ok = reqwest::get(format!("{base}/ping"))
+        .await
+        .expect("request failed");
+    assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn post_json_array_body_reaches_the_endpoint_without_params() {
+    let base = spawn_server(NO_PARAMS_SERVER).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/ping"))
+        .header("content-type", "application/json")
+        .body("[1, 2, 3]")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "pong");
+}
+
+#[tokio::test]
 async fn endpoint_map_populated() {
     let executor = parse_and_build(HELLO_SERVER);
     let endpoints = executor.endpoints();
@@ -172,7 +246,7 @@ async fn server_config_defaults() {
         host: None,
         port: None,
         cors_origins: None,
-        static_files: None,
+        removed_static: None,
         webhook_secrets: None,
     };
     assert_eq!(config.host_or_default(), "127.0.0.1");
@@ -185,11 +259,109 @@ async fn server_config_custom() {
         host: Some("0.0.0.0".to_string()),
         port: Some(8080),
         cors_origins: Some(vec!["http://localhost:3000".to_string()]),
-        static_files: None,
+        removed_static: None,
         webhook_secrets: None,
     };
     assert_eq!(config.host_or_default(), "0.0.0.0");
     assert_eq!(config.port_or_default(), 8080);
+}
+
+// ── CORS response headers (issue #667) ──────────────────────────
+
+/// One CORS response header, `None` when absent.
+fn cors_header(resp: &reqwest::Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .map(|v| v.to_str().expect("header is not valid UTF-8").to_string())
+}
+
+/// Records the CORS headers of a preflight and of a simple request, for the
+/// wildcard config and for a configured origin list.
+///
+/// tower-http 0.7 relaxed the `Vary` defaults (tower-rs/tower-http#674): `Vary`
+/// now carries only the request headers whose CORS response headers are
+/// actually request-dependent. With `Any` origins/methods/headers nothing is
+/// request-dependent, so the three-header default
+/// (`origin, access-control-request-method, access-control-request-headers`)
+/// that 0.6 always sent is gone; with an origin list only `origin` is sent.
+#[tokio::test]
+async fn cors_headers_for_preflight_and_simple_request() {
+    let client = reqwest::Client::new();
+
+    // Wildcard config (no `cors_origins`).
+    let base = spawn_server(HELLO_SERVER).await;
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/hello"))
+        .header("origin", "http://example.com")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "content-type")
+        .send()
+        .await
+        .expect("preflight failed");
+    assert_eq!(preflight.status(), 200);
+    assert_eq!(
+        cors_header(&preflight, "access-control-allow-origin").as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        cors_header(&preflight, "access-control-allow-methods").as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        cors_header(&preflight, "access-control-allow-headers").as_deref(),
+        Some("*")
+    );
+    assert_eq!(cors_header(&preflight, "vary"), None);
+
+    let simple = client
+        .get(format!("{base}/hello?name=world"))
+        .header("origin", "http://example.com")
+        .send()
+        .await
+        .expect("simple request failed");
+    assert_eq!(simple.status(), 200);
+    assert_eq!(
+        cors_header(&simple, "access-control-allow-origin").as_deref(),
+        Some("*")
+    );
+    assert_eq!(cors_header(&simple, "access-control-allow-methods"), None);
+    assert_eq!(cors_header(&simple, "access-control-allow-headers"), None);
+    assert_eq!(cors_header(&simple, "vary"), None);
+
+    // Configured origin list: the request origin is echoed, not `*`.
+    let config = ServerConfig {
+        host: None,
+        port: None,
+        cors_origins: Some(vec!["http://allowed.example".to_string()]),
+        removed_static: None,
+        webhook_secrets: None,
+    };
+    let base = spawn_server_with(HELLO_SERVER, Some(&config)).await;
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/hello"))
+        .header("origin", "http://allowed.example")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await
+        .expect("preflight failed");
+    assert_eq!(preflight.status(), 200);
+    assert_eq!(
+        cors_header(&preflight, "access-control-allow-origin").as_deref(),
+        Some("http://allowed.example")
+    );
+    assert_eq!(cors_header(&preflight, "vary").as_deref(), Some("origin"));
+
+    let disallowed = client
+        .get(format!("{base}/hello?name=world"))
+        .header("origin", "http://other.example")
+        .send()
+        .await
+        .expect("simple request failed");
+    assert_eq!(disallowed.status(), 200);
+    assert_eq!(
+        cors_header(&disallowed, "access-control-allow-origin"),
+        None
+    );
 }
 
 const MULTI_ENDPOINT_SERVER: &str = r#"#! boundary: server
@@ -365,41 +537,17 @@ async fn default_status_is_200() {
     assert_eq!(resp.status(), 200);
 }
 
-// ── Issue #44: Html type and content-type inference ───────────
+// ── Issue #44: content-type inference and overrides ───────────
 
-const HTML_ENDPOINT_SERVER: &str = r#"#! boundary: server
+const CONTENT_TYPE_OVERRIDE_SERVER: &str = r#"#! boundary: server
 
-endpoint page() -> Html
-  give "<h1>Hello</h1>"
-"#;
-
-#[tokio::test]
-async fn html_return_type_infers_content_type() {
-    let base = spawn_server(HTML_ENDPOINT_SERVER).await;
-    let resp = reqwest::get(format!("{base}/page"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let ct = resp
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert_eq!(ct, "text/html");
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("<h1>Hello</h1>"));
-}
-
-const HTML_OVERRIDE_SERVER: &str = r#"#! boundary: server
-
-endpoint page() -> Html
+endpoint page() -> Text
   give "<data/>" with content_type: "application/xml"
 "#;
 
 #[tokio::test]
 async fn explicit_content_type_overrides_return_type() {
-    let base = spawn_server(HTML_OVERRIDE_SERVER).await;
+    let base = spawn_server(CONTENT_TYPE_OVERRIDE_SERVER).await;
     let resp = reqwest::get(format!("{base}/page"))
         .await
         .expect("request failed");
@@ -447,264 +595,6 @@ async fn missing_header_field_returns_unit() {
         .expect("request failed");
     // Unit maps to 204 No Content
     assert_eq!(resp.status(), 204);
-}
-
-// ── Issue #45: Html auto-escaping and composition ──────────────
-
-const HTML_ESCAPE_SERVER: &str = r#"#! boundary: server
-
-endpoint safe(name: Text) -> Html
-  give "<p>Hello, {name}</p>"
-"#;
-
-#[tokio::test]
-async fn html_auto_escapes_interpolation() {
-    let base = spawn_server(HTML_ESCAPE_SERVER).await;
-    let resp = reqwest::get(format!("{base}/safe?name=<script>alert(1)</script>"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    // The interpolated value should be escaped
-    assert!(body.contains("&lt;script&gt;"));
-    assert!(!body.contains("<script>alert"));
-}
-
-const HTML_RAW_SERVER: &str = r#"#! boundary: server
-
-pure nav
-  gives Html
-  do
-    give "<nav>Home</nav>"
-
-endpoint page() -> Html
-  n = nav()
-  give "<div>{!n}</div>"
-"#;
-
-#[tokio::test]
-async fn html_raw_interp_bypasses_escaping() {
-    let base = spawn_server(HTML_RAW_SERVER).await;
-    let resp = reqwest::get(format!("{base}/page"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    // {!n} should insert raw HTML without escaping
-    assert!(body.contains("<nav>Home</nav>"));
-}
-
-const HTML_LAYOUT_SERVER: &str = r#"#! boundary: server
-
-endpoint doc() -> Html
-  give html.layout("My Page", "<p>content</p>")
-"#;
-
-#[tokio::test]
-async fn html_layout_produces_document() {
-    let base = spawn_server(HTML_LAYOUT_SERVER).await;
-    let resp = reqwest::get(format!("{base}/doc"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let ct = resp
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert_eq!(ct, "text/html");
-    let body = resp.text().await.unwrap();
-    assert!(body.starts_with("<!DOCTYPE html>"));
-    assert!(body.contains("<title>My Page</title>"));
-    assert!(body.contains("<p>content</p>"));
-}
-
-const HTML_COMPOSE_SERVER: &str = r#"#! boundary: server
-
-pure header
-  gives Html
-  do
-    give "<header>FORGE</header>"
-
-pure footer
-  gives Html
-  do
-    give "<footer>2026</footer>"
-
-endpoint composed() -> Html
-  h = header()
-  f = footer()
-  give "<div>{!h}<main>body</main>{!f}</div>"
-"#;
-
-#[tokio::test]
-async fn html_composition_via_pure_functions() {
-    let base = spawn_server(HTML_COMPOSE_SERVER).await;
-    let resp = reqwest::get(format!("{base}/composed"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("<header>FORGE</header>"));
-    assert!(body.contains("<main>body</main>"));
-    assert!(body.contains("<footer>2026</footer>"));
-}
-
-// ── Static file serving tests (issue #46) ───────────────────────
-
-#[tokio::test]
-async fn static_file_served_with_correct_mime() {
-    let tmp = tempfile::tempdir().expect("tmpdir");
-    let css_dir = tmp.path().join("css");
-    std::fs::create_dir_all(&css_dir).unwrap();
-    std::fs::write(css_dir.join("style.css"), "body { color: red }").unwrap();
-
-    let config = ServerConfig {
-        host: None,
-        port: None,
-        cors_origins: None,
-        webhook_secrets: None,
-        static_files: Some(StaticConfig {
-            root: Some(tmp.path().to_str().unwrap().to_string()),
-            prefix: Some("/static".to_string()),
-        }),
-    };
-
-    let source = r#"#! boundary: server
-endpoint ping()
-  give "pong"
-"#;
-    let base = spawn_server_with_config(source, Some(&config)).await;
-    let resp = reqwest::get(format!("{base}/static/css/style.css"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let ct = resp
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(ct.contains("text/css"), "expected text/css, got {ct}");
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "body { color: red }");
-}
-
-#[tokio::test]
-async fn static_file_404_for_missing() {
-    let tmp = tempfile::tempdir().expect("tmpdir");
-
-    let config = ServerConfig {
-        host: None,
-        port: None,
-        cors_origins: None,
-        webhook_secrets: None,
-        static_files: Some(StaticConfig {
-            root: Some(tmp.path().to_str().unwrap().to_string()),
-            prefix: Some("/static".to_string()),
-        }),
-    };
-
-    let source = r#"#! boundary: server
-endpoint ping()
-  give "pong"
-"#;
-    let base = spawn_server_with_config(source, Some(&config)).await;
-    let resp = reqwest::get(format!("{base}/static/nope.js"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 404);
-}
-
-#[tokio::test]
-async fn static_does_not_shadow_dynamic_routes() {
-    let tmp = tempfile::tempdir().expect("tmpdir");
-    // Create a file that would match the endpoint name
-    std::fs::write(tmp.path().join("ping"), "static content").unwrap();
-
-    let config = ServerConfig {
-        host: None,
-        port: None,
-        cors_origins: None,
-        webhook_secrets: None,
-        static_files: Some(StaticConfig {
-            root: Some(tmp.path().to_str().unwrap().to_string()),
-            prefix: Some("/static".to_string()),
-        }),
-    };
-
-    let source = r#"#! boundary: server
-endpoint ping()
-  give "dynamic pong"
-"#;
-    let base = spawn_server_with_config(source, Some(&config)).await;
-    // Dynamic route should win
-    let resp = reqwest::get(format!("{base}/ping"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "dynamic pong");
-}
-
-#[tokio::test]
-async fn asset_function_returns_prefixed_path() {
-    let source = r#"#! boundary: server
-endpoint link() -> Html
-  url = asset("css/style.css")
-  give "<link href='{url}'>"
-"#;
-    let mut config = forge::config::ForgeConfig::default_mock_config();
-    config.server = Some(ServerConfig {
-        host: None,
-        port: None,
-        cors_origins: None,
-        webhook_secrets: None,
-        static_files: Some(StaticConfig {
-            root: Some("static".to_string()),
-            prefix: Some("/static".to_string()),
-        }),
-    });
-
-    let base = spawn_server_with_full_config(source, config).await;
-    let resp = reqwest::get(format!("{base}/link"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    assert!(
-        body.contains("/static/css/style.css"),
-        "expected /static/css/style.css in: {body}"
-    );
-}
-
-#[tokio::test]
-async fn asset_function_custom_prefix() {
-    let source = r#"#! boundary: server
-endpoint img_url()
-  url = asset("img/logo.png")
-  give url
-"#;
-    let mut config = forge::config::ForgeConfig::default_mock_config();
-    config.server = Some(ServerConfig {
-        host: None,
-        port: None,
-        cors_origins: None,
-        webhook_secrets: None,
-        static_files: Some(StaticConfig {
-            root: Some("public".to_string()),
-            prefix: Some("/assets".to_string()),
-        }),
-    });
-
-    let base = spawn_server_with_full_config(source, config).await;
-    let resp = reqwest::get(format!("{base}/img_url"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    assert_eq!(body, "/assets/img/logo.png");
 }
 
 // ── Issue #52: Webhook support ────────────────────────────────────
@@ -813,6 +703,22 @@ async fn webhook_invalid_json_returns_400() {
 }
 
 #[tokio::test]
+async fn webhook_empty_json_body_returns_400() {
+    // Unlike a plain endpoint POST, `/webhook/:name` always required a JSON
+    // payload: an empty body was a 400 before the invalid-JSON check for
+    // endpoints existed, and it stays one.
+    let base = spawn_webhook_server(WEBHOOK_SERVER).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/webhook/hook"))
+        .header("content-type", "application/json")
+        .body("")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
 async fn webhook_wrong_content_type_returns_400() {
     let base = spawn_webhook_server(WEBHOOK_SERVER).await;
     let client = reqwest::Client::new();
@@ -844,7 +750,7 @@ async fn webhook_nonexistent_endpoint_returns_404() {
 
 #[tokio::test]
 async fn webhook_hmac_valid_signature_accepted() {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
     let secret = "test-secret-123";
@@ -854,7 +760,7 @@ async fn webhook_hmac_valid_signature_accepted() {
     let base = spawn_webhook_server_with_secrets(WEBHOOK_SERVER, secrets).await;
 
     let body = r#"{"payload": "signed"}"#;
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    let mut mac: Hmac<Sha256> = Hmac::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(body.as_bytes());
     let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
 
@@ -972,6 +878,117 @@ async fn webhook_no_secret_configured_skips_verification() {
         .await
         .expect("request failed");
     assert_eq!(resp.status(), 200);
+}
+
+// ── webhook_received tracer event (issue #336) ───────────────────────
+
+/// Spawn a server with a capturing tracer plus optional HMAC secrets, returning
+/// `(base_url, tracer)` so tests can assert on the emitted events.
+async fn spawn_webhook_server_with_tracer(
+    source: &str,
+    secrets: Option<std::collections::HashMap<String, String>>,
+) -> (String, forge::tracer::Tracer) {
+    let program = forge::parser::parse(source).expect("parse failed");
+    let tracer = forge::tracer::Tracer::with_capture();
+    let executor = TaskExecutor::new(program, mock_registry(), Some(tracer.clone()));
+    let event_bus = forge::runtime::event_bus::EventBus::new_shared(None);
+    let mut server = ForgeServer::new(executor, None).with_event_bus(event_bus);
+    if let Some(secrets) = secrets {
+        server = server.with_webhook_secrets(secrets);
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind failed");
+    let port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        server
+            .run_on_listener(listener)
+            .await
+            .expect("server failed");
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    (format!("http://127.0.0.1:{port}"), tracer)
+}
+
+#[tokio::test]
+async fn webhook_received_emitted_without_secret() {
+    let (base, tracer) = spawn_webhook_server_with_tracer(WEBHOOK_SERVER, None).await;
+    let body = r#"{"payload": "hi"}"#;
+    reqwest::Client::new()
+        .post(format!("{base}/webhook/hook"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("request failed");
+
+    let log = tracer.captured_log();
+    let (_, payload) = log
+        .iter()
+        .find(|(name, _)| name == "webhook_received")
+        .expect("webhook_received not emitted");
+    assert_eq!(payload["endpoint"], "hook");
+    assert!(payload["signature_valid"].is_null());
+    assert_eq!(payload["body_bytes"].as_u64().unwrap() as usize, body.len());
+}
+
+#[tokio::test]
+async fn webhook_received_emitted_on_valid_signature() {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let secret = "valid-secret";
+    let mut secrets = std::collections::HashMap::new();
+    secrets.insert("hook".to_string(), secret.to_string());
+    let (base, tracer) = spawn_webhook_server_with_tracer(WEBHOOK_SERVER, Some(secrets)).await;
+
+    let body = r#"{"payload": "ok"}"#;
+    let mut mac: Hmac<Sha256> = Hmac::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+
+    reqwest::Client::new()
+        .post(format!("{base}/webhook/hook"))
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", &signature)
+        .body(body)
+        .send()
+        .await
+        .expect("request failed");
+
+    let log = tracer.captured_log();
+    let (_, payload) = log
+        .iter()
+        .find(|(name, _)| name == "webhook_received")
+        .expect("webhook_received not emitted");
+    assert_eq!(payload["signature_valid"], serde_json::json!(true));
+}
+
+#[tokio::test]
+async fn webhook_received_emitted_on_invalid_signature() {
+    let mut secrets = std::collections::HashMap::new();
+    secrets.insert("hook".to_string(), "real-secret".to_string());
+    let (base, tracer) = spawn_webhook_server_with_tracer(WEBHOOK_SERVER, Some(secrets)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/webhook/hook"))
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", "sha256=deadbeef")
+        .body(r#"{"payload": "bad"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 401);
+
+    let log = tracer.captured_log();
+    let (_, payload) = log
+        .iter()
+        .find(|(name, _)| name == "webhook_received")
+        .expect("webhook_received not emitted");
+    assert_eq!(payload["signature_valid"], serde_json::json!(false));
 }
 
 // ── Multi-file serve support ──────────────────────────────────
@@ -1132,66 +1149,11 @@ async fn multi_file_emit_from_endpoint_with_event_from_other_file() {
     assert_eq!(resp.text().await.unwrap(), "processed: test payload");
 }
 
-// ── Multi-file with Html rendering ────────────────────────────
-
-const MULTI_HTML_CORE: &str = r#"
-pure render_header
-  gives Html
-  do
-    give "<header>FORGE</header>"
-"#;
-
-const MULTI_HTML_WEB: &str = r#"#! boundary: server
-
-endpoint page() -> Html
-  h = render_header()
-  give html.layout("Test Page", h)
-"#;
-
-#[tokio::test]
-async fn multi_file_html_rendering_across_files() {
-    let base = spawn_multi_file_server(&[MULTI_HTML_WEB, MULTI_HTML_CORE]).await;
-    let resp = reqwest::get(format!("{base}/page"))
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-    let ct = resp
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert_eq!(ct, "text/html");
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("<!DOCTYPE html>"));
-    assert!(body.contains("<title>Test Page</title>"));
-    assert!(body.contains("<header>FORGE</header>"));
-}
-
 // ── forge-sensei web endpoint tests ───────────────────────────
 
 /// Load and merge the actual forge-sensei source files.
 async fn spawn_sensei_web_server() -> String {
-    let core_source =
-        std::fs::read_to_string("workflows/forge-sensei/core.forge").expect("read core.forge");
-    let web_source =
-        std::fs::read_to_string("workflows/forge-sensei/web.forge").expect("read web.forge");
-
-    let core_program = forge::parser::parse(&core_source).expect("parse core.forge failed");
-    let web_program = forge::parser::parse(&web_source).expect("parse web.forge failed");
-
-    let source_files = vec![
-        forge::compose::SourceFile {
-            path: "core.forge".to_string(),
-            source: core_source,
-            program: core_program,
-        },
-        forge::compose::SourceFile {
-            path: "web.forge".to_string(),
-            source: web_source,
-            program: web_program,
-        },
-    ];
+    let source_files = sensei_server_source_files();
     let composed =
         forge::compose::merge_programs(&source_files).expect("merge sensei files failed");
     let executor = TaskExecutor::new(composed.program, mock_registry(), None);
@@ -1214,6 +1176,30 @@ async fn spawn_sensei_web_server() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+fn sensei_server_source_files() -> Vec<forge::compose::SourceFile> {
+    [
+        ("types.forge", "tests/fixtures/sensei/shared/types.forge"),
+        ("events.forge", "tests/fixtures/sensei/shared/events.forge"),
+        ("states.forge", "tests/fixtures/sensei/shared/states.forge"),
+        ("tasks.forge", "tests/fixtures/sensei/server/tasks.forge"),
+        ("flows.forge", "tests/fixtures/sensei/server/flows.forge"),
+        ("agent.forge", "tests/fixtures/sensei/server/agent.forge"),
+        ("web.forge", "tests/fixtures/sensei/server/web.forge"),
+    ]
+    .into_iter()
+    .map(|(name, path)| {
+        let source = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("read {path}"));
+        let program =
+            forge::parser::parse(&source).unwrap_or_else(|_| panic!("parse {path} failed"));
+        forge::compose::SourceFile {
+            path: name.to_string(),
+            source,
+            program,
+        }
+    })
+    .collect()
+}
+
 #[tokio::test]
 async fn sensei_status_returns_html_page() {
     let base = spawn_sensei_web_server().await;
@@ -1221,13 +1207,15 @@ async fn sensei_status_returns_html_page() {
         .await
         .expect("request failed");
     assert_eq!(resp.status(), 200);
+    // Endpoints return Text since the Html type was removed (#485); the
+    // fixture's page builders still emit the same markup as plain text.
     let ct = resp
         .headers()
         .get("content-type")
         .unwrap()
         .to_str()
         .unwrap();
-    assert_eq!(ct, "text/html");
+    assert_eq!(ct, "text/plain");
     let body = resp.text().await.unwrap();
     assert!(body.contains("<title>forge-sensei | Status</title>"));
     assert!(body.contains("Sensei Status"));
@@ -1362,6 +1350,113 @@ async fn sensei_webhook_learn_accepts_json() {
 }
 
 #[tokio::test]
+async fn sensei_json_status_endpoint_returns_api_payload() {
+    let base = spawn_sensei_web_server().await;
+    let resp = reqwest::get(format!("{base}/api/status"))
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(ct, "application/json");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["status"].as_str().unwrap().contains("forge-sensei"));
+}
+
+#[tokio::test]
+async fn sensei_json_update_mastery_preserves_number_param() {
+    let base = spawn_sensei_web_server().await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/update-mastery"))
+        .json(&serde_json::json!({"score": 72}))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["result"].as_str().unwrap().contains("journeyman"));
+}
+
+#[tokio::test]
+async fn sensei_raw_body_update_mastery_preserves_number_param() {
+    let base = spawn_sensei_web_server().await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/update-mastery"))
+        .body("75")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["result"].as_str().unwrap().contains("journeyman"));
+}
+
+/// Regression for #282: a form-encoded POST from the pure-FORGE client sent
+/// `score=75` with `Content-Type: text/plain`. The server treats any body
+/// containing `=` as form-encoded, but previously forced every value to
+/// `Text`, so `api_update_mastery(score: Number)` received `Text("75")` and
+/// failed the type check — surfaced to the user as "server unreachable".
+/// The server now coerces each form-encoded value to the endpoint's declared
+/// parameter type (symmetric with the raw-body path).
+#[tokio::test]
+async fn sensei_form_encoded_update_mastery_preserves_number_param() {
+    let base = spawn_sensei_web_server().await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/update-mastery"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body("score=75")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["result"].as_str().unwrap().contains("journeyman"));
+}
+
+/// Same regression but without a Content-Type header — matches exactly what
+/// `web.post` sends (`text/plain`). The form-encoded branch is selected
+/// purely on the body containing `=`, so the fix must not depend on the
+/// header either.
+#[tokio::test]
+async fn sensei_form_encoded_update_mastery_no_content_type_header() {
+    let base = spawn_sensei_web_server().await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/update-mastery"))
+        .body("score=98")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["result"].as_str().unwrap().contains("expert"));
+    assert!(body["result"].as_str().unwrap().contains("98%"));
+}
+
+/// Backward-compat lock: form-encoded POST to a Text-typed endpoint must
+/// still deliver the raw string, not silently coerce to something else.
+#[tokio::test]
+async fn sensei_form_encoded_text_param_unchanged() {
+    let base = spawn_sensei_web_server().await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/ingest-fact"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body("category=flows&fact=flows+use+stages+with+needs")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
 async fn sensei_nonexistent_endpoint_returns_404() {
     let base = spawn_sensei_web_server().await;
     let resp = reqwest::get(format!("{base}/nonexistent"))
@@ -1372,32 +1467,13 @@ async fn sensei_nonexistent_endpoint_returns_404() {
 
 #[tokio::test]
 async fn sensei_all_endpoints_registered() {
-    let core_source =
-        std::fs::read_to_string("workflows/forge-sensei/core.forge").expect("read core.forge");
-    let web_source =
-        std::fs::read_to_string("workflows/forge-sensei/web.forge").expect("read web.forge");
-
-    let core_program = forge::parser::parse(&core_source).expect("parse core.forge failed");
-    let web_program = forge::parser::parse(&web_source).expect("parse web.forge failed");
-
-    let source_files = vec![
-        forge::compose::SourceFile {
-            path: "core.forge".to_string(),
-            source: core_source,
-            program: core_program,
-        },
-        forge::compose::SourceFile {
-            path: "web.forge".to_string(),
-            source: web_source,
-            program: web_program,
-        },
-    ];
+    let source_files = sensei_server_source_files();
     let composed =
         forge::compose::merge_programs(&source_files).expect("merge sensei files failed");
     let executor = TaskExecutor::new(composed.program, mock_registry(), None);
     let endpoints = executor.endpoints();
 
-    // All 7 endpoints should be registered
+    // HTML, webhook, and JSON API endpoints should be registered.
     assert!(endpoints.contains_key("status"), "missing status endpoint");
     assert!(
         endpoints.contains_key("ask_form"),
@@ -1417,5 +1493,219 @@ async fn sensei_all_endpoints_registered() {
         endpoints.contains_key("webhook_learn"),
         "missing webhook_learn endpoint"
     );
-    assert_eq!(endpoints.len(), 7);
+    assert!(
+        endpoints.contains_key("api_status"),
+        "missing api_status endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_ask"),
+        "missing api_ask endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_review"),
+        "missing api_review endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_ingest"),
+        "missing api_ingest endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_ingest_fact"),
+        "missing api_ingest_fact endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_learn_from_session"),
+        "missing api_learn_from_session endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_assess_detailed"),
+        "missing api_assess_detailed endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_deep_dive"),
+        "missing api_deep_dive endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_update_mastery"),
+        "missing api_update_mastery endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_batch_assess"),
+        "missing api_batch_assess endpoint"
+    );
+    assert!(
+        endpoints.contains_key("api_self_assess"),
+        "missing api_self_assess endpoint (#247)"
+    );
+    assert_eq!(endpoints.len(), 18);
+}
+
+// ── Approval webhook tests (issue #182) ──────────────────────────
+
+/// Spawn a server whose event bus is returned so tests can subscribe.
+async fn spawn_approval_server() -> (String, forge::runtime::event_bus::SharedEventBus) {
+    let source = "#! boundary: server\n\nendpoint noop() -> Text\n  give \"ok\"\n";
+    let program = forge::parser::parse(source).expect("parse failed");
+    let executor = TaskExecutor::new(program, mock_registry(), None);
+    let event_bus = forge::runtime::event_bus::EventBus::new_shared(None);
+    let server = ForgeServer::new(executor, None).with_event_bus(event_bus.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind failed");
+    let port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        server
+            .run_on_listener(listener)
+            .await
+            .expect("server failed");
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    (format!("http://127.0.0.1:{port}"), event_bus)
+}
+
+/// Spawn a server *without* an event bus.
+async fn spawn_approval_server_no_bus() -> String {
+    let source = "#! boundary: server\n\nendpoint noop() -> Text\n  give \"ok\"\n";
+    let program = forge::parser::parse(source).expect("parse failed");
+    let executor = TaskExecutor::new(program, mock_registry(), None);
+    let server = ForgeServer::new(executor, None);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind failed");
+    let port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        server
+            .run_on_listener(listener)
+            .await
+            .expect("server failed");
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    format!("http://127.0.0.1:{port}")
+}
+
+#[tokio::test]
+async fn approval_webhook_json_publishes_event() {
+    let (base, bus) = spawn_approval_server().await;
+
+    // Subscribe to ApprovalResponse before sending the webhook.
+    let mut rx = {
+        let mut guard = bus.write().await;
+        guard.subscribe("ApprovalResponse", "test-agent", None)
+    };
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/webhook/approval"))
+        .header("content-type", "application/json")
+        .body(r#"{"request_id":"req-001","approved":true,"comment":"lgtm"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for event")
+        .expect("channel closed");
+
+    assert_eq!(event.event_name, "ApprovalResponse");
+    assert_eq!(event.source_agent, "webhook");
+    let req_id = event.fields.get("request_id").expect("missing request_id");
+    assert!(matches!(&req_id.value, forge::runtime::confidence::Value::Text(s) if s == "req-001"));
+    let approved = event.fields.get("approved").expect("missing approved");
+    assert!(matches!(
+        &approved.value,
+        forge::runtime::confidence::Value::Bool(true)
+    ));
+    let comment = event.fields.get("comment").expect("missing comment");
+    assert!(matches!(&comment.value, forge::runtime::confidence::Value::Text(s) if s == "lgtm"));
+}
+
+#[tokio::test]
+async fn approval_webhook_form_encoded_publishes_event() {
+    let (base, bus) = spawn_approval_server().await;
+
+    let mut rx = {
+        let mut guard = bus.write().await;
+        guard.subscribe("ApprovalResponse", "test-agent", None)
+    };
+
+    // Simulate Slack interactive payload: form-encoded with a JSON `payload` field.
+    let slack_json = r#"{"actions":[{"action_id":"approve","value":"approved:req-002"}],"user":{"id":"U123","name":"alice"}}"#;
+    let form_body = format!("payload={}", urlencoding::encode(slack_json));
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/webhook/approval"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form_body)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for event")
+        .expect("channel closed");
+
+    assert_eq!(event.event_name, "ApprovalResponse");
+    let req_id = event.fields.get("request_id").expect("missing request_id");
+    assert!(matches!(&req_id.value, forge::runtime::confidence::Value::Text(s) if s == "req-002"));
+    let approved = event.fields.get("approved").expect("missing approved");
+    assert!(matches!(
+        &approved.value,
+        forge::runtime::confidence::Value::Bool(true)
+    ));
+    let comment = event.fields.get("comment").expect("missing comment");
+    // Comment is built from Slack user info.
+    assert!(
+        matches!(&comment.value, forge::runtime::confidence::Value::Text(s) if s == "alice (U123)")
+    );
+}
+
+#[tokio::test]
+async fn approval_webhook_no_event_bus_returns_503() {
+    let base = spawn_approval_server_no_bus().await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/webhook/approval"))
+        .header("content-type", "application/json")
+        .body(r#"{"request_id":"req-003","approved":false,"comment":"nope"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 503);
+}
+
+#[tokio::test]
+async fn approval_webhook_invalid_payload_returns_400() {
+    let (base, _bus) = spawn_approval_server().await;
+    let client = reqwest::Client::new();
+
+    // Invalid JSON body.
+    let resp = client
+        .post(format!("{base}/webhook/approval"))
+        .header("content-type", "application/json")
+        .body("not json")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 400);
+
+    // Unsupported content type.
+    let resp = client
+        .post(format!("{base}/webhook/approval"))
+        .header("content-type", "text/plain")
+        .body("hello")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 400);
 }

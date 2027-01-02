@@ -1,0 +1,469 @@
+# FORGE example validation manifest.
+#
+# `check = "ok"` means parser/resolver/checkers must produce no errors.
+# Warnings are allowed and remain visible in the test summary.
+# `check = "error"` means the example intentionally fails with the listed text.
+# `run = "mock"` means the example may execute in required CI with FORGE_MOCK=1.
+# `run_error = "<substring>"` means the mock run must fail with a runtime error
+# containing that text instead of succeeding.
+# `run = "live_only"` means runtime execution requires external agents, providers,
+# credentials, or side effects and is skipped by required CI.
+#
+# Paths under `tests/fixtures/` are showcase examples that moved out of core
+# (#488) but that core tests still read; they are validated here as well.
+
+[[cases]]
+name = "fact-check pool agent fixture"
+paths = [
+  "tests/fixtures/agents/fact_check_pool.forge",
+]
+check = "ok"
+
+[[cases]]
+name = "approval gate agent"
+paths = [
+  "tests/fixtures/agents/approval-gate/main.forge",
+]
+check = "ok"
+manifest = "tests/fixtures/agents/approval-gate/forge.project.toml"
+
+[[cases]]
+name = "PR review bot"
+paths = ["tests/fixtures/agents/pr-review-bot/server.forge"]
+check = "ok"
+manifest = "tests/fixtures/agents/pr-review-bot/forge.project.toml"
+
+[[cases]]
+name = "slack-adapter agents library (fixture)"
+paths = [
+  "tests/fixtures/agents/slack-adapter/main.forge",
+  "tests/fixtures/agents/slack-adapter/agents.forge",
+]
+check = "ok"
+merge = true
+manifest = "tests/fixtures/agents/slack-adapter/forge.project.toml"
+
+[[cases]]
+name = "mock-runnable quiz tutor agent"
+paths = ["tests/fixtures/agents/quiz_tutor.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "hello world"
+paths = ["examples/basics/hello.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "task if fails recovers a runtime error"
+paths = ["examples/basics/if_fails.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "fn main block statements at normal indentation (#863)"
+paths = ["examples/basics/main_blocks.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "structured config: file.read + toml.parse (#380)"
+paths = ["examples/basics/structured_config.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "schedule block demo (#331)"
+paths = ["examples/basics/schedule.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "correlate block demo (#334)"
+paths = ["examples/basics/correlate.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "correlate end-to-end smoke (#334)"
+paths = ["examples/basics/correlate_e2e.forge"]
+check = "ok"
+
+[[cases]]
+name = "command examples (fixtures)"
+paths = [
+  "tests/fixtures/command/command_argv.forge",
+  "tests/fixtures/command/command_background.forge",
+  "tests/fixtures/command/command_background_cancel.forge",
+  "tests/fixtures/command/command_env.forge",
+  "tests/fixtures/command/command_fail.forge",
+  "tests/fixtures/command/command_stderr.forge",
+  "tests/fixtures/command/command_success.forge",
+  "tests/fixtures/command/command_timeout.forge",
+  "tests/fixtures/command/command_workdir.forge",
+  "tests/fixtures/command/exec_compose.forge",
+  "tests/fixtures/command/exec_fail.forge",
+  "tests/fixtures/command/exec_multi.forge",
+  "tests/fixtures/command/skill_finder.forge",
+]
+check = "ok"
+
+[[cases]]
+name = "mock-runnable exec examples"
+paths = [
+  "tests/fixtures/command/exec_success.forge",
+  "tests/fixtures/command/exec_when_dispatch.forge",
+]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "boundary expected error"
+paths = [
+  "examples/errors/boundary_error_client.forge",
+  "examples/errors/boundary_error_server.forge",
+]
+check = "error"
+expect = ["server-only symbol"]
+merge = true
+
+[[cases]]
+name = "command gate expected error"
+paths = ["examples/errors/command_gate_error.forge"]
+check = "error"
+expect = ["used before checking"]
+
+[[cases]]
+name = "exec pure expected error"
+paths = ["examples/errors/exec_pure_error.forge"]
+check = "error"
+expect = ["cannot use", "exec"]
+
+[[cases]]
+name = "exec uncertain expected error"
+paths = ["examples/errors/exec_uncertain_error.forge"]
+check = "error"
+expect = ["unhandled uncertain"]
+
+[[cases]]
+name = "pure expected error"
+paths = ["examples/errors/pure_error.forge"]
+check = "error"
+expect = ["cannot use", "reason"]
+
+[[cases]]
+name = "states expected error"
+paths = ["examples/errors/states_error.forge"]
+check = "error"
+expect = ["illegal transition"]
+
+[[cases]]
+name = "uncertain expected error"
+paths = ["examples/errors/uncertain_error.forge"]
+check = "error"
+expect = ["unhandled uncertain"]
+
+[[cases]]
+name = "resolution expected error"
+paths = ["examples/errors/resolution_error.forge"]
+check = "error"
+expect = [
+  "call to undeclared function `judge`",
+  "pattern `Nonexistent` never matches",
+  "tag patterns compare exact text",
+]
+
+[[cases]]
+name = "llm examples"
+paths = [
+  "examples/llm/code_review.forge",
+  "examples/llm/docgen.forge",
+  "examples/llm/research.forge",
+  "examples/llm/security_scanner.forge",
+]
+check = "ok"
+
+[[cases]]
+name = "mock-runnable classify example"
+paths = ["examples/llm/classify.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "observer web example"
+paths = [
+  "tests/fixtures/observer/server.forge",
+  "tests/fixtures/observer/shared.forge",
+]
+check = "ok"
+
+[[cases]]
+name = "sentinel web example"
+paths = [
+  "tests/fixtures/sentinel/server.forge",
+  "tests/fixtures/sentinel/shared.forge",
+]
+check = "ok"
+config = "tests/fixtures/sentinel/forge.config.toml"
+merge = true
+
+[[cases]]
+name = "tic-tac-toe multi-file example"
+paths = [
+  "tests/fixtures/tictactoe/platform.forge",
+  "tests/fixtures/tictactoe/room_agent.forge",
+  "tests/fixtures/tictactoe/ai_opponent.forge",
+  "tests/fixtures/tictactoe/matchmaking.forge",
+]
+check = "ok"
+manifest = "tests/fixtures/tictactoe/forge.project.toml"
+merge = true
+
+[[cases]]
+name = "wiki multi-file example"
+paths = [
+  "tests/fixtures/wiki/server.forge",
+  "tests/fixtures/wiki/shared.forge",
+]
+check = "ok"
+config = "tests/fixtures/wiki/forge.config.toml"
+merge = true
+
+[[cases]]
+name = "surface-audit drift agent workflow (issues #229/#449)"
+paths = ["workflows/surface-audit.forge"]
+check = "ok"
+
+[[cases]]
+name = "sensei fixture single-file workflow"
+paths = ["tests/fixtures/sensei.forge"]
+check = "ok"
+
+[[cases]]
+name = "sensei fixture multi-file server workflow"
+paths = [
+  "tests/fixtures/sensei/shared/types.forge",
+  "tests/fixtures/sensei/shared/events.forge",
+  "tests/fixtures/sensei/shared/states.forge",
+  "tests/fixtures/sensei/server/tasks.forge",
+  "tests/fixtures/sensei/server/flows.forge",
+  "tests/fixtures/sensei/server/agent.forge",
+  "tests/fixtures/sensei/server/web.forge",
+]
+check = "ok"
+manifest = "tests/fixtures/sensei/forge.project.toml"
+merge = true
+
+[[cases]]
+name = "sensei fixture client workflow"
+paths = ["tests/fixtures/sensei/client/client.forge"]
+check = "ok"
+manifest = "tests/fixtures/sensei/client/forge.project.toml"
+
+# ── #475 CLI JSON fixtures ──────────────────────────────────────────────────
+# Small programs used only by `tests/cli_json_tests.rs`; classified here so the
+# manifest covers every `.forge` file in the repo.
+
+[[cases]]
+name = "CLI json: agent with a deterministic handler (#475)"
+paths = ["tests/fixtures/echo_agent.forge"]
+check = "ok"
+
+[[cases]]
+name = "CLI json: warnings-only states program (#475)"
+paths = ["tests/fixtures/warnings_only.forge"]
+check = "ok"
+
+[[cases]]
+name = "CLI json: record/replay oracle program (#475)"
+paths = ["tests/fixtures/replay_llm.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "CLI json: pool whose workers say and spend (#475)"
+paths = ["tests/fixtures/pool_say.forge"]
+check = "ok"
+
+[[cases]]
+name = "CLI json: agent handler that says (#475)"
+paths = ["tests/fixtures/say_agent.forge"]
+check = "ok"
+
+[[cases]]
+name = "CLI json: spawned child that says (#475)"
+paths = ["tests/fixtures/spawn_child_say.forge"]
+check = "ok"
+
+[[cases]]
+name = "CLI json: system agents that say (#550)"
+paths = ["tests/fixtures/system_say.forge"]
+check = "ok"
+
+[[cases]]
+name = "check --manifest: declared skill + self-contained sources (#495)"
+paths = [
+  "tests/fixtures/skill-project/main.forge",
+  "tests/fixtures/skill-project/states.forge",
+]
+check = "ok"
+manifest = "tests/fixtures/skill-project/forge.project.toml"
+
+[[cases]]
+name = "check --manifest: skill-only source (#495)"
+paths = ["tests/fixtures/skill-project/skill_only.forge"]
+check = "ok"
+manifest = "tests/fixtures/skill-project/forge.project.toml"
+
+[[cases]]
+name = "check --manifest: undeclared skill still errors (#495)"
+paths = ["tests/fixtures/skill-project/undeclared.forge"]
+check = "error"
+expect = ["unknown capability 'skill.ghost.boo'"]
+manifest = "tests/fixtures/skill-project/forge.project.toml"
+
+[[cases]]
+name = "check --manifest: cross-source lifecycle resolves composed (#516)"
+paths = [
+  "tests/fixtures/manifest-cross-state/main.forge",
+  "tests/fixtures/manifest-cross-state/states.forge",
+]
+check = "ok"
+merge = true
+manifest = "tests/fixtures/manifest-cross-state/forge.project.toml"
+
+[[cases]]
+name = "check --manifest: diagnostic in the second source (#519)"
+paths = [
+  "tests/fixtures/manifest-diag-second/a.forge",
+  "tests/fixtures/manifest-diag-second/b.forge",
+]
+check = "error"
+expect = ["unknown lifecycle `Missing`"]
+merge = true
+manifest = "tests/fixtures/manifest-diag-second/forge.project.toml"
+
+[[cases]]
+name = "CLI json: command that sleeps, for the envelope duration (#479)"
+paths = ["tests/fixtures/slow_command.forge"]
+check = "ok"
+
+[[cases]]
+name = "CLI json: skill LLM call is billed in the run summary (#479)"
+paths = ["tests/fixtures/skill_llm.forge"]
+check = "ok"
+config = "tests/fixtures/sentinel/forge.config.toml"
+
+[[cases]]
+name = "knowledge scope: seed finding and correction in pkg-a (#583)"
+paths = ["tests/fixtures/engineering_team/knowledge/seed.forge"]
+check = "ok"
+
+[[cases]]
+name = "knowledge scope: recall seeded finding from pkg-a (#583)"
+paths = ["tests/fixtures/engineering_team/knowledge/recall.forge"]
+check = "ok"
+
+[[cases]]
+name = "knowledge scope: recall from pkg-b is filtered (#583)"
+paths = ["tests/fixtures/engineering_team/knowledge/other-scope.forge"]
+check = "ok"
+
+[[cases]]
+name = "knowledge scope: both entries and self-declared scope filter (#583)"
+paths = ["tests/fixtures/engineering_team/knowledge/same-scope.forge"]
+check = "ok"
+
+[[cases]]
+name = "knowledge retrieval: query, list, open and supersede (#604)"
+paths = ["examples/knowledge/query.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team: verification boundary (#582)"
+paths = ["tests/fixtures/engineering_team/verification.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: unchecked command error (#582)"
+paths = ["tests/fixtures/engineering_team/errors/unchecked-command.forge"]
+check = "error"
+expect = ["used before checking"]
+
+[[cases]]
+name = "engineering team: illegal transition error (#582)"
+paths = ["tests/fixtures/engineering_team/errors/illegal-transition.forge"]
+check = "error"
+expect = ["illegal transition"]
+
+[[cases]]
+name = "engineering team: unguarded transition error (#582)"
+paths = ["tests/fixtures/engineering_team/errors/unguarded-transition.forge"]
+check = "error"
+expect = ["unguarded transition"]
+
+[[cases]]
+name = "engineering team: gate alias rejected (#577)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-alias.forge"]
+check = "error"
+expect = ["used before checking"]
+
+[[cases]]
+name = "engineering team: gate parameter rejected (#577)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-parameter.forge"]
+check = "error"
+expect = ["used before checking"]
+
+[[cases]]
+name = "engineering team: gate template rejected (#577)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-template.forge"]
+check = "error"
+expect = ["used before checking"]
+
+[[cases]]
+name = "engineering team: checked result, dishonest branch (#582)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-branch.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: warden escalation ladder (#584)"
+paths = ["tests/fixtures/engineering_team/recovery/ladder.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: retry cap terminates at the limit (#579)"
+paths = ["tests/fixtures/engineering_team/recovery/retry-cap.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team: coordinator resume keeps terminal state (#578)"
+paths = ["tests/fixtures/engineering_team/recovery/resume.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team: configured budget stops the run (#602)"
+paths = ["tests/fixtures/engineering_team/gaps/budget.forge"]
+check = "ok"
+run = "mock"
+config = "tests/fixtures/engineering_team/gaps/budget.config.toml"
+run_error = "budget exceeded:"
+
+[[cases]]
+name = "engineering team: claimable task board with storage (#601)"
+paths = ["tests/fixtures/engineering_team/gaps/task-board.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team: integrated workflow end to end (#585)"
+paths = ["tests/fixtures/engineering_team/team.forge"]
+check = "ok"
+
+[[cases]]
+name = "adoption: forge run resume fixture (#601)"
+paths = ["tests/fixtures/adoption/resume.forge"]
+check = "ok"
+run = "mock"

@@ -13,7 +13,7 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -23,12 +23,12 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -37,18 +37,31 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test
+      - name: Run test suite
+        run: cargo test --locked
+      # StartupManager E2E (#254): exercise the real launchctl/systemd path
+      # on macOS and Linux. Linux needs a user systemd session; if it's not
+      # available in the runner, the test skips itself cleanly.
+      - name: StartupManager E2E (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          loginctl enable-linger "$USER" || true
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          FORGE_SERVICE_E2E=1 cargo test --locked --test startup_manager_tests
+      - name: StartupManager E2E (macOS)
+        if: matrix.os == 'macos-latest'
+        run: FORGE_SERVICE_E2E=1 cargo test --locked --test startup_manager_tests
 
   msrv:
-    name: MSRV (1.85)
+    name: MSRV
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.85"
+          toolchain: "1.90"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check
+      - run: cargo check --locked

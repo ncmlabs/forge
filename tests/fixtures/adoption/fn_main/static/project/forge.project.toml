@@ -1,0 +1,7 @@
+[project]
+name = "fn-main-descendant-budget"
+version = "0.1.0"
+description = "fn main descendant budget fixture (#623)"
+
+[build]
+entry = "main.forge"

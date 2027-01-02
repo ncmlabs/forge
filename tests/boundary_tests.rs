@@ -149,6 +149,96 @@ task process
 }
 
 #[test]
+fn client_referencing_server_symbol_named_knowledge_is_error() {
+    let server = "\
+#! boundary: server
+
+task knowledge
+  needs data: Text
+  gives Text
+  do
+    give data
+";
+    let client = "\
+#! boundary: client
+
+task show_ui
+  needs input: Text
+  gives Text
+  do
+    result = knowledge(input)
+    give result
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert_eq!(errs[0].code, "E058");
+    assert!(errs[0].message.contains("knowledge"));
+    assert!(errs[0].message.contains("server"));
+    assert_eq!(errs[0].file, "client.forge");
+}
+
+#[test]
+fn server_referencing_client_symbol_named_knowledge_is_error() {
+    let client = "\
+#! boundary: client
+
+pure knowledge
+  needs data: Text
+  gives Text
+  do
+    give data
+";
+    let server = "\
+#! boundary: server
+
+task process
+  needs input: Text
+  gives Text
+  do
+    result = knowledge(input)
+    give result
+";
+    let diags = check_boundary(&[(client, "client.forge"), (server, "server.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert_eq!(errs[0].code, "E059");
+    assert!(errs[0].message.contains("knowledge"));
+    assert!(errs[0].message.contains("client"));
+    assert_eq!(errs[0].file, "server.forge");
+}
+
+#[test]
+fn shared_referencing_server_symbol_named_knowledge_is_error() {
+    let server = "\
+#! boundary: server
+
+task knowledge
+  needs data: Text
+  gives Text
+  do
+    give data
+";
+    let shared = "\
+#! boundary: shared
+
+task use_secret
+  needs input: Text
+  gives Text
+  do
+    result = knowledge(input)
+    give result
+";
+    let diags = check_boundary(&[(server, "server.forge"), (shared, "shared.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert_eq!(errs[0].code, "E060");
+    assert!(errs[0].message.contains("knowledge"));
+    assert!(errs[0].message.contains("server"));
+    assert_eq!(errs[0].file, "shared.forge");
+}
+
+#[test]
 fn shared_type_accessible_from_server_and_client() {
     let shared = "\
 #! boundary: shared
@@ -208,6 +298,40 @@ agent MyAgent
     assert_eq!(errs.len(), 1);
     assert!(errs[0].message.contains("Session"));
     assert!(errs[0].message.contains("handler"));
+}
+
+#[test]
+fn session_expression_recurses_into_nested_references() {
+    let server = "\
+#! boundary: server
+
+pure server_only
+  needs input: Text
+  gives Text
+  do
+    give input
+";
+    let client = "\
+#! boundary: client
+
+event ReviewUpdate
+  payload: Text
+
+task review
+  needs input: Text
+  gives Text
+  do
+    prompt_text = \"review {input}\"
+    result = session \"code-review\" prompt prompt_text tools [server_only(input)] budget 2.0 on progress -> emit ReviewUpdate(server_only(input))
+    give result
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert!(
+        errs.iter().any(|d| d.message.contains("server_only")),
+        "expected boundary checker to recurse into session subexpressions: {:?}",
+        errs.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -418,7 +542,9 @@ task noop
 // ── HTTP client boundary enforcement (issue #51) ────────────
 
 #[test]
-fn web_fetch_in_client_boundary_is_error() {
+fn web_fetch_in_client_boundary_is_ok() {
+    // Updated for #250: web.fetch is a legitimate client capability for pure-FORGE
+    // HTTP clients talking to a server. Only shared boundary still rejects it.
     let source = "\
 #! boundary: client
 
@@ -428,13 +554,16 @@ fn main
 ";
     let diags = check_boundary(&[(source, "client.forge")]);
     let errs = errors(&diags);
-    assert_eq!(errs.len(), 1);
-    assert!(errs[0].message.contains("web.fetch()"));
-    assert!(errs[0].message.contains("client"));
+    assert!(
+        errs.is_empty(),
+        "web.fetch should be allowed in client boundary (#250), got: {:?}",
+        errs
+    );
 }
 
 #[test]
-fn web_post_in_client_boundary_is_error() {
+fn web_post_in_client_boundary_is_ok() {
+    // Updated for #250: see above.
     let source = "\
 #! boundary: client
 
@@ -444,9 +573,29 @@ fn main
 ";
     let diags = check_boundary(&[(source, "client.forge")]);
     let errs = errors(&diags);
+    assert!(
+        errs.is_empty(),
+        "web.post should be allowed in client boundary (#250), got: {:?}",
+        errs
+    );
+}
+
+#[test]
+fn web_fetch_in_shared_boundary_is_error() {
+    // Added for #250: shared is the one boundary where web.* is not allowed
+    // (shared is for types + pure code that both sides import).
+    let source = "\
+#! boundary: shared
+
+fn main
+  page = web.fetch(\"https://example.com\")
+  give page
+";
+    let diags = check_boundary(&[(source, "shared.forge")]);
+    let errs = errors(&diags);
     assert_eq!(errs.len(), 1);
-    assert!(errs[0].message.contains("web.post()"));
-    assert!(errs[0].message.contains("client"));
+    assert!(errs[0].message.contains("web.fetch()"));
+    assert!(errs[0].message.contains("shared"));
 }
 
 #[test]
@@ -502,4 +651,147 @@ fn main
 ";
     let diags = check_boundary(&[(source, "server.forge")]);
     assert!(diags.is_empty());
+}
+
+#[test]
+fn recall_query_references_are_checked_across_boundaries() {
+    let server = "\
+#! boundary: server
+
+task secret
+  needs n: Number
+  gives Text
+  do
+    give \"s\"
+";
+    let client = "\
+#! boundary: client
+
+task use_it
+  gives Text
+  do
+    x = recall \"{secret(1)}\"
+    give x
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert!(errs[0].message.contains("secret"));
+    assert!(errs[0].message.contains("server"));
+}
+
+#[test]
+fn knowledge_query_argument_references_are_checked_across_boundaries() {
+    let server = "\
+#! boundary: server
+
+task secret
+  needs n: Number
+  gives Text
+  do
+    give \"s\"
+";
+    let client = "\
+#! boundary: client
+
+task use_it
+  gives Text
+  do
+    x = knowledge.query(query: \"{secret(1)}\", max_tokens: 10)
+    give x
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert!(errs[0].message.contains("secret"));
+    assert!(errs[0].message.contains("server"));
+}
+
+#[test]
+fn knowledge_list_and_open_argument_references_are_checked_across_boundaries() {
+    let server = "\
+#! boundary: server
+
+task secret
+  needs n: Number
+  gives Text
+  do
+    give \"s\"
+";
+    for call in [
+        "knowledge.list(query: \"{secret(1)}\", limit: 5)",
+        "knowledge.open(id: \"{secret(1)}\", max_tokens: 10)",
+        "knowledge.supersede(id: \"{secret(1)}\", content: \"new\")",
+    ] {
+        let client = format!(
+            "#! boundary: client\n\ntask use_it\n  gives Text\n  do\n    x = {call}\n    give x\n"
+        );
+        let diags = check_boundary(&[(server, "server.forge"), (&client, "client.forge")]);
+        let errs = errors(&diags);
+        assert_eq!(errs.len(), 1, "{call}: got: {diags:?}");
+        assert!(errs[0].message.contains("secret"));
+        assert!(errs[0].message.contains("server"));
+    }
+}
+
+#[test]
+fn knowledge_identifier_still_works_as_variable_parameter_and_field() {
+    let source = "\
+type Note
+  knowledge: Text
+
+task echo
+  needs knowledge: Text
+  gives Text
+  do
+    note = Note(knowledge: knowledge)
+    give note.knowledge
+
+fn main
+  knowledge = \"fact\"
+  say echo(knowledge)
+";
+    let program = parse(source).unwrap();
+    let mut diags = forge::checker::check_all(&program, "knowledge_ident.forge");
+    diags.extend(check_boundary(&[(source, "knowledge_ident.forge")]));
+    let errs = errors(&diags);
+    assert!(
+        errs.is_empty(),
+        "`knowledge` as a variable/parameter/field must keep working: {:?}",
+        errs.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn boundary_check_covers_if_fails_and_if_stuck() {
+    let server = "\
+#! boundary: server
+
+task secret
+  gives Text
+  do
+    give \"s\"
+";
+    let client = "\
+#! boundary: client
+
+task use_it
+  gives Text
+  do
+    give \"ok\"
+  if fails
+    give secret()
+
+agent worker
+  on start
+    say \"ok\"
+  if stuck for 3 turns
+    give secret()
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 2, "got: {:?}", diags);
+    assert!(errs
+        .iter()
+        .all(|d| d.code == "E058" && d.message.contains("secret")));
 }

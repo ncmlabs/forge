@@ -118,6 +118,50 @@ fn detect_kind_server() {
 }
 
 #[test]
+fn detect_sensei_cli_and_server_build_shapes() {
+    let types =
+        std::fs::read_to_string("tests/fixtures/sensei/shared/types.forge").expect("read types");
+    let events =
+        std::fs::read_to_string("tests/fixtures/sensei/shared/events.forge").expect("read events");
+    let states =
+        std::fs::read_to_string("tests/fixtures/sensei/shared/states.forge").expect("read states");
+    let tasks =
+        std::fs::read_to_string("tests/fixtures/sensei/server/tasks.forge").expect("read tasks");
+    let flows =
+        std::fs::read_to_string("tests/fixtures/sensei/server/flows.forge").expect("read flows");
+    let agent =
+        std::fs::read_to_string("tests/fixtures/sensei/server/agent.forge").expect("read agent");
+    let web = std::fs::read_to_string("tests/fixtures/sensei/server/web.forge").expect("read web");
+    let client =
+        std::fs::read_to_string("tests/fixtures/sensei/client/client.forge").expect("read client");
+
+    let cli = compose::merge_programs(&[
+        parse_source("types.forge", &types),
+        parse_source("client.forge", &client),
+    ])
+    .expect("sensei CLI sources should merge");
+    assert_eq!(
+        compose::detect_kind(&cli.program),
+        Some(compose::ProgramKind::AgentCli)
+    );
+
+    let server = compose::merge_programs(&[
+        parse_source("types.forge", &types),
+        parse_source("events.forge", &events),
+        parse_source("states.forge", &states),
+        parse_source("tasks.forge", &tasks),
+        parse_source("flows.forge", &flows),
+        parse_source("agent.forge", &agent),
+        parse_source("web.forge", &web),
+    ])
+    .expect("sensei server sources should merge");
+    assert_eq!(
+        compose::detect_kind(&server.program),
+        Some(compose::ProgramKind::Server)
+    );
+}
+
+#[test]
 fn detect_kind_none_for_pure_library() {
     let f = parse_source(
         "lib.forge",
@@ -156,7 +200,7 @@ fn parse_and_merge_sources_rejects_invalid() {
 #[test]
 fn manifest_from_single_file() {
     let manifest = forge::manifest::ProjectManifest::from_single_file(
-        std::path::Path::new("examples/hello.forge"),
+        std::path::Path::new("examples/basics/hello.forge"),
         None,
     );
     assert_eq!(manifest.project.name, "hello");
@@ -166,14 +210,14 @@ fn manifest_from_single_file() {
 #[test]
 fn manifest_tictactoe_parses() {
     let manifest = forge::manifest::ProjectManifest::load(std::path::Path::new(
-        "examples/tictactoe/forge.project.toml",
+        "tests/fixtures/tictactoe/forge.project.toml",
     ))
     .expect("should load");
     assert_eq!(manifest.project.name, "tictactoe");
     assert_eq!(manifest.output_name(), "tictactoe");
 
     let sources = manifest
-        .resolve_sources(std::path::Path::new("examples/tictactoe"))
+        .resolve_sources(std::path::Path::new("tests/fixtures/tictactoe"))
         .expect("should resolve");
     assert_eq!(sources.len(), 4); // entry + 3 sources
 }
@@ -183,10 +227,10 @@ fn manifest_tictactoe_parses() {
 #[test]
 fn compose_tictactoe_parses_and_merges() {
     let files = [
-        "examples/tictactoe/platform.forge",
-        "examples/tictactoe/room_agent.forge",
-        "examples/tictactoe/ai_opponent.forge",
-        "examples/tictactoe/matchmaking.forge",
+        "tests/fixtures/tictactoe/platform.forge",
+        "tests/fixtures/tictactoe/room_agent.forge",
+        "tests/fixtures/tictactoe/ai_opponent.forge",
+        "tests/fixtures/tictactoe/matchmaking.forge",
     ];
 
     let source_files: Vec<SourceFile> = files
@@ -242,4 +286,111 @@ fn find_agent_by_name() {
 
     let gamma = compose::find_agent(&f.program, Some("gamma"));
     assert!(gamma.is_none());
+}
+
+#[test]
+fn find_states_by_name_and_none() {
+    for source in [
+        "states First\n  a -> a\n\nstates Second\n  x -> x\n",
+        "states Second\n  x -> x\n\nstates First\n  a -> a\n",
+    ] {
+        let program = forge::parser::parse(source).expect("parse");
+        let states = compose::find_states(&program, Some("Second")).expect("named states");
+        assert_eq!(states.name.node, "Second");
+        assert!(
+            compose::find_states(&program, None).is_none(),
+            "no lifecycle name must resolve to no states"
+        );
+    }
+}
+
+// ── embedded config validation (#485) ─────────────────────────
+
+#[test]
+fn embed_config_with_server_static_fails_the_build() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("app.forge"),
+        "use\n  llm.reason\n\nagent mybot\n  on hello(name: Text)\n    say \"hi {name}\"\n",
+    )
+    .expect("write source");
+    let manifest_path = tmp.path().join("forge.project.toml");
+    std::fs::write(
+        &manifest_path,
+        "[project]\nname = \"embedtest\"\n\n[build]\nentry = \"app.forge\"\n",
+    )
+    .expect("write manifest");
+    let config_path = tmp.path().join("bad.toml");
+    std::fs::write(
+        &config_path,
+        "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n\n[server.static]\nroot = \"public\"\n",
+    )
+    .expect("write config");
+
+    let manifest = forge::manifest::ProjectManifest::load(&manifest_path).expect("load manifest");
+    // `build()` stops at the embedded-config step, so no crate is generated
+    // and no `cargo build` runs.
+    let err = match forge::build::BuildPipeline::new(manifest, tmp.path().to_path_buf())
+        .embed_config(Some(config_path))
+        .build()
+    {
+        Ok(_) => panic!("an embedded config with [server.static] must fail the build"),
+        Err(e) => e,
+    };
+
+    let msg = err.to_string();
+    assert!(msg.contains("invalid embedded config"), "{msg}");
+    assert!(
+        msg.contains("`[server.static]` was removed in v0.3"),
+        "{msg}"
+    );
+}
+
+// ── install-service --config validation (#625) ────────────────
+
+#[test]
+fn install_service_config_missing_file_names_path_and_creates_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("missing.config.toml");
+    let err = forge::build::canonical_service_config(Some(missing.to_str().expect("utf-8 path")))
+        .expect_err("a missing --config must fail before installing");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(missing.to_str().expect("utf-8 path")),
+        "error must name the missing path: {msg}"
+    );
+    assert!(
+        !dir.path().join(".forge").exists(),
+        "no log directory may be created on a config error"
+    );
+}
+
+#[test]
+fn install_service_config_stores_the_canonical_path() {
+    let rel_dir = std::path::PathBuf::from("target")
+        .join(format!("install-service-config-{}", std::process::id()));
+    std::fs::create_dir_all(&rel_dir).expect("create relative config dir");
+    let rel_config = rel_dir.join("forge.config.toml");
+    std::fs::write(
+        &rel_config,
+        "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n",
+    )
+    .expect("write config");
+
+    let resolved = forge::build::canonical_service_config(Some(
+        rel_config.to_str().expect("utf-8 config path"),
+    ))
+    .expect("valid config resolves")
+    .expect("path returned");
+    assert!(
+        resolved.is_absolute(),
+        "service config path must be absolute: {}",
+        resolved.display()
+    );
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(&rel_config).expect("canonical config path")
+    );
+
+    let _ = std::fs::remove_dir_all(&rel_dir);
 }

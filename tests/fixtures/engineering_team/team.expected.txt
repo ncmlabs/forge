@@ -1,0 +1,7 @@
+objective=O1
+attempts=A:2,B:1
+verified=A:A2,B:B1
+rejected=stale:2,failed_check:1,duplicate:1
+completions=1
+recalled=A:yes,B:no
+audit_matches_coordinator=true

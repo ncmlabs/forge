@@ -313,13 +313,13 @@ fn main
 
 #[test]
 fn parse_hello_forge() {
-    let source = std::fs::read_to_string("examples/hello.forge").unwrap();
+    let source = std::fs::read_to_string("examples/basics/hello.forge").unwrap();
     ForgeParser::parse(Rule::program, &source).unwrap();
 }
 
 #[test]
 fn parse_classify_forge() {
-    let source = std::fs::read_to_string("examples/classify.forge").unwrap();
+    let source = std::fs::read_to_string("examples/llm/classify.forge").unwrap();
     ForgeParser::parse(Rule::program, &source).unwrap();
 }
 
@@ -868,6 +868,32 @@ fn spawn_with_confidence_cap_only() {
 fn spawn_with_memory_init_only() {
     let src = "task run_it\n  do\n    spawn helper\n      with memory level: 3\n";
     ForgeParser::parse(Rule::task_decl, src).unwrap();
+}
+
+// isolate worktree (#194)
+
+#[test]
+fn spawn_with_isolate_worktree() {
+    let src = "task run_it\n  do\n    spawn worker\n      isolate worktree \"feature/fix-123\"\n";
+    ForgeParser::parse(Rule::task_decl, src).unwrap();
+}
+
+#[test]
+fn spawn_with_isolate_and_knowledge() {
+    let src = "task run_it\n  do\n    id = spawn implementer\n      isolate worktree \"feature/new\"\n      with knowledge where category == \"CODE\"\n      with confidence_cap: 0.9\n";
+    ForgeParser::parse(Rule::task_decl, src).unwrap();
+}
+
+#[test]
+fn session_with_isolate_worktree() {
+    let src = r#"session "implement" agent "claude" prompt "do it" isolate worktree "feature/fix-123" timeout 30m"#;
+    ForgeParser::parse(Rule::session_expr, src).unwrap();
+}
+
+#[test]
+fn session_with_isolate_and_hooks() {
+    let src = r#"session "implement" agent "claude" prompt "do it" isolate worktree "feature/fix" on progress -> emit status(it)"#;
+    ForgeParser::parse(Rule::session_expr, src).unwrap();
 }
 
 // find_expr (#84)

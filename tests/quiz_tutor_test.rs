@@ -16,7 +16,7 @@ fn load_quiz_tutor() -> (
     Option<forge::ast::StatesDecl>,
     forge::ast::Program,
 ) {
-    let source = std::fs::read_to_string("examples/quiz_tutor.forge")
+    let source = std::fs::read_to_string("tests/fixtures/agents/quiz_tutor.forge")
         .expect("could not read quiz_tutor.forge");
     let program = forge::parser::parse(&source).expect("parse failed");
 
@@ -73,6 +73,7 @@ async fn quiz_tutor_full_session() {
         mock_registry(),
         None,
         program,
+        None,
         None,
         None,
     );
@@ -158,6 +159,7 @@ async fn quiz_tutor_requires_guard_rejects_early_answer() {
         program,
         None,
         None,
+        None,
     );
 
     // Answering before start should be rejected by requires guard
@@ -194,6 +196,7 @@ async fn quiz_tutor_stuck_detection() {
         registry,
         None,
         program,
+        None,
         None,
         None,
     );

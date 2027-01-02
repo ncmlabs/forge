@@ -1,0 +1,19 @@
+# Detached child budget fixture (#602): the parent spawns a child from its
+# handler and continues, while the child's priced call crosses the run budget.
+# The detached child's terminal budget error must fail the run with exit 1.
+use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "detached budget probe"
+    say "child-finished"
+
+agent parent
+  on start
+    spawn worker as "child"
+    say "parent-continues"
+
+system detached_budget
+  use
+    p: parent

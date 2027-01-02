@@ -1,0 +1,10 @@
+# Lifecycle boundary (#582): E044 rejects a transition in a handler without an
+# exact `requires lifecycle == <state>` guard.
+states ObjectivePhase
+  reviewing -> verified
+  verified -> completed
+
+agent unguarded_edge
+  lifecycle: ObjectivePhase
+  on Closeout
+    transition to completed

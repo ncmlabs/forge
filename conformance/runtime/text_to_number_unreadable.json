@@ -1,0 +1,11 @@
+{
+  "name": "text_to_number_unreadable",
+  "category": "runtime",
+  "subcategory": "text",
+  "description": "text.to_number rejects unreadable text as a runtime error naming the function and text",
+  "input": "fn main\n  give text.to_number(\"not-a-number\")\n",
+  "expected": {
+    "outcome": "run_error",
+    "error_contains": ["text.to_number", "not-a-number"]
+  }
+}

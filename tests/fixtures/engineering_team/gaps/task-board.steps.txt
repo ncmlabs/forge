@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# task-board (#601, #584) — claimable task board with a 1s lease and persisted
+# board memory across two `forge run` processes sharing one storage root.
+#
+# Run from the repository root, after `cargo build -q`:
+#   bash tests/fixtures/engineering_team/gaps/task-board.steps.txt
+#
+# Process 1 grants T1 to w1, rejects w2, completes T1, grants T2 to w2 and
+# expires its lease. Process 2 restores the board's ownership table, reports it
+# and retires without granting anything again. Without the persisted board the
+# second process would repeat the full claim flow and fail the expected
+# transcript.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+ET_DIR="${ET_DIR:-$SCRIPT_DIR/..}"
+FORGE="${FORGE:-$ROOT/target/debug/forge}"
+ET_DIR="$(cd "$ET_DIR" && pwd)"
+if [ ! -x "$FORGE" ]; then
+  echo "task-board: forge binary not found: $FORGE" >&2
+  exit 1
+fi
+FORGE="$(cd "$(dirname "$FORGE")" && pwd)/$(basename "$FORGE")"
+P="$ET_DIR/gaps/task-board.forge"
+EXPECTED="$ET_DIR/gaps/task-board.expected.txt"
+CFG="$ET_DIR/mock.config.toml"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/home"
+export HOME="$WORK/home"
+unset FORGE_MOCK FORGE_APP_CONFIG FORGE_BUDGET FORGE_PROVIDER FORGE_TRACE FORGE_STORAGE_ROOT FORGE_OUTPUT
+export FORGE_CONFIG="$CFG"
+export FORGE_STORAGE_ROOT="$WORK/store"
+OUT1="$WORK/out1.json"
+OUT2="$WORK/out2.json"
+cd "$WORK"
+
+timeout 30 "$FORGE" run "$P" --json >"$OUT1" 2>"$WORK/err1"
+rc1=$?
+timeout 30 "$FORGE" run "$P" --json >"$OUT2" 2>"$WORK/err2"
+rc2=$?
+echo "first_exit=$rc1"
+echo "second_exit=$rc2"
+
+python3 - "$OUT1" "$OUT2" "$EXPECTED" <<'PY'
+import json, sys
+
+first = json.load(open(sys.argv[1]))["data"]["output"]
+second = json.load(open(sys.argv[2]))["data"]["output"]
+expected = open(sys.argv[3]).read().splitlines()
+actual = first + second
+if actual != expected:
+    print("combined data.output mismatch")
+    print(f"expected={expected}")
+    print(f"first={first}")
+    print(f"second={second}")
+    sys.exit(1)
+print("combined data.output matches expected")
+print(f"first_lines={len(first)} second_lines={len(second)}")
+PY
+out_rc=$?
+
+status=0
+[ "$rc1" -eq 0 ] || status=1
+[ "$rc2" -eq 0 ] || status=1
+[ "$out_rc" -eq 0 ] || status=1
+exit "$status"

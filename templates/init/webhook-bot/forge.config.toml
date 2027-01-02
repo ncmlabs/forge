@@ -1,0 +1,24 @@
+# Mock is the default provider: deterministic, no API key, no tokens, $0.
+[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+# ── Real providers ───────────────────────────────────────────────────────────
+# Uncomment one, then set `default` above to its name.
+#
+# [providers.claude-haiku]
+# type = "anthropic"
+# model = "claude-haiku-4-5-20251001"
+# api_key = "${ANTHROPIC_API_KEY}"
+# Anthropic returns no token probabilities, so its answers have unknown
+# confidence. Handle them with `else`, set assumed_confidence (0..1) here,
+# or use a pool.
+#
+# [providers.local]
+# type = "openai-compat"
+# model = "llama3.2"
+# base_url = "http://localhost:11434/v1"
+# api_key = "not-required"

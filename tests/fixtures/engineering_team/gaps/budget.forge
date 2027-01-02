@@ -1,0 +1,39 @@
+# Budget probe (#602, #584): with budget.config.toml the priced mock provider's
+# first call crosses `[llm.budget].max_cost_usd`, so the run stops with a
+# runtime error and one budget escalation. With the plain mock config the six
+# calls are free and all run.
+
+use
+  llm.reason
+
+task probe_call
+  needs i: Number
+  do
+    verdict = reason "budget probe call {i}: is revision A2 correct?"
+    when verdict.sure -> say "call={i} verdict=sure"
+    when verdict.unsure -> say "call={i} verdict=unsure"
+    else -> say "call={i} verdict=unreliable"
+
+agent caller
+  memory
+    calls: Number
+  on start
+    for i in [1, 2, 3, 4, 5, 6]
+      probe_call(i)
+      memory.calls = memory.calls + 1
+    say "calls={memory.calls}"
+    retire
+
+warden foreman
+  manages [caller]
+  on budget: downgrade, self
+  on stuck: nudge, self
+  on crash: restart, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on timeout: restart, self
+  max_retries 3 per 1h then escalate
+
+system budget
+  use
+    caller: caller

@@ -1,0 +1,22 @@
+# Detached descendant budget fixture (#623): `fn main` spawns `parent` inline,
+# `parent` spawns `worker` detached and retires, and the body finishes. The
+# worker's priced call crosses the run budget afterwards, so the run must end
+# with the budget error, exit 1, and keep the earlier output and the charge.
+# The fixture sits under `static/` because discovery skips that component: a
+# program that must fail belongs in a test, not in `examples/validation.toml`.
+use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "worker probe"
+    say "worker-finished"
+
+agent parent
+  on start
+    spawn worker as "child"
+    say "parent-finished"
+
+fn main
+  spawn parent as "p"
+  say "main-finished"

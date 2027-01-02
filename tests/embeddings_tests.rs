@@ -2,25 +2,33 @@
 // Tests data.embed and data.search with mock embedding provider.
 // Run: cargo test embed_
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use forge::compose;
 use forge::config::{EmbeddingsConfig, ForgeConfig};
 use forge::llm::providers::mock::{MockEmbeddingProvider, MockProvider};
 use forge::llm::registry::ProviderRegistry;
+use forge::llm::{EmbeddingProvider, EmbeddingRequest, EmbeddingResponse, ProviderError};
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::storage::ForgeStorage;
 use forge::runtime::vector_index::VectorIndex;
+use forge::tracer::Tracer;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::{Child, Command};
 
 // ── Helpers ────────────────────────────────────────────────────────
 
 fn load_wiki_program() -> forge::ast::Program {
-    let server_src =
-        std::fs::read_to_string("examples/wiki/server.forge").expect("could not read server.forge");
-    let shared_src =
-        std::fs::read_to_string("examples/wiki/shared.forge").expect("could not read shared.forge");
+    let server_src = std::fs::read_to_string("tests/fixtures/wiki/server.forge")
+        .expect("could not read server.forge");
+    let shared_src = std::fs::read_to_string("tests/fixtures/wiki/shared.forge")
+        .expect("could not read shared.forge");
 
     let server_prog = forge::parser::parse(&server_src).expect("parse server.forge failed");
     let shared_prog = forge::parser::parse(&shared_src).expect("parse shared.forge failed");
@@ -56,7 +64,7 @@ fn wiki_mock_registry() -> Arc<ProviderRegistry> {
 }
 
 fn seed_wiki_content(storage: &ForgeStorage) {
-    let content_dir = Path::new("examples/wiki/content");
+    let content_dir = Path::new("tests/fixtures/wiki/content");
     seed_content_recursive(content_dir, storage);
 }
 
@@ -100,6 +108,80 @@ fn mock_config_with_embeddings() -> ForgeConfig {
     config
 }
 
+fn parse_program(src: &str) -> forge::ast::Program {
+    forge::parser::parse(src).expect("test program must parse")
+}
+
+fn assert_traced_request_and_response(
+    log: &[(String, serde_json::Value)],
+    operation: &str,
+    input: &str,
+) {
+    let requests: Vec<_> = log
+        .iter()
+        .filter(|(name, _)| name == "llm_request")
+        .collect();
+    let responses: Vec<_> = log
+        .iter()
+        .filter(|(name, _)| name == "llm_response")
+        .collect();
+    assert_eq!(requests.len(), 1, "expected one llm_request: {log:?}");
+    assert_eq!(responses.len(), 1, "expected one llm_response: {log:?}");
+    let request = &requests[0].1;
+    let response = &responses[0].1;
+    assert_eq!(request["operation"], operation);
+    assert_eq!(response["operation"], operation);
+    assert_eq!(request["request_id"], response["request_id"]);
+    assert_eq!(request["prompt_len"], input.len());
+    for (_, frame) in log {
+        assert!(
+            !frame.to_string().contains(input),
+            "trace frame leaked the input text: {frame}"
+        );
+    }
+}
+
+struct FailingEmbeddingProvider;
+
+#[async_trait::async_trait]
+impl EmbeddingProvider for FailingEmbeddingProvider {
+    fn name(&self) -> &str {
+        "failing-embed"
+    }
+
+    fn embedding_dimensions(&self) -> usize {
+        4
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {
+        Err(ProviderError::Unavailable {
+            provider: self.name().to_string(),
+            reason: "intentional test failure".to_string(),
+        })
+    }
+}
+
+async fn capture_embed_run(
+    src: &str,
+    embed_provider: forge::llm::BoxedEmbeddingProvider,
+) -> (
+    Result<forge::runtime::confidence::ConfidentValue, forge::runtime::executor::RuntimeError>,
+    Vec<(String, serde_json::Value)>,
+) {
+    let tracer = Tracer::with_capture();
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
+    let executor = TaskExecutor::new(
+        parse_program(src),
+        wiki_mock_registry(),
+        Some(tracer.clone()),
+    )
+    .with_config(mock_config_with_embeddings())
+    .with_embeddings(embed_provider, vector_index)
+    .with_stdout_echo(false);
+    let result = executor.run().await;
+    (result, tracer.captured_log())
+}
+
 /// Spawn wiki HTTP server with embeddings enabled on a random port.
 async fn spawn_embed_server() -> (String, tempfile::TempDir) {
     let program = load_wiki_program();
@@ -110,10 +192,9 @@ async fn spawn_embed_server() -> (String, tempfile::TempDir) {
     let embed_provider: forge::llm::BoxedEmbeddingProvider =
         Arc::new(MockEmbeddingProvider::new("mock", 64));
     let vectors_path = tmp.path().join("vectors.json");
-    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(
-        64,
-        Some(&vectors_path),
-    )));
+    let vector_index = Arc::new(tokio::sync::Mutex::new(
+        VectorIndex::new(64, Some(&vectors_path)).unwrap(),
+    ));
 
     let executor = TaskExecutor::new(program, wiki_mock_registry(), None)
         .with_storage(storage)
@@ -142,7 +223,7 @@ async fn spawn_embed_server() -> (String, tempfile::TempDir) {
 
 #[test]
 fn embed_vector_index_cosine_similarity() {
-    let mut index = VectorIndex::new(3, None);
+    let mut index = VectorIndex::new(3, None).unwrap();
 
     // Orthogonal vectors should have zero similarity
     index
@@ -164,7 +245,7 @@ fn embed_vector_index_cosine_similarity() {
 
 #[test]
 fn embed_vector_index_top_k_ordering() {
-    let mut index = VectorIndex::new(3, None);
+    let mut index = VectorIndex::new(3, None).unwrap();
 
     index
         .insert("far", "far away", vec![0.0, 0.0, 1.0], HashMap::new())
@@ -190,7 +271,7 @@ fn embed_vector_index_persistence() {
 
     // Write
     {
-        let mut index = VectorIndex::new(3, Some(&path));
+        let mut index = VectorIndex::new(3, Some(&path)).unwrap();
         index
             .insert("doc1", "hello world", vec![1.0, 0.0, 0.0], HashMap::new())
             .unwrap();
@@ -200,7 +281,7 @@ fn embed_vector_index_persistence() {
     }
 
     // Read back
-    let index = VectorIndex::new(3, Some(&path));
+    let index = VectorIndex::new(3, Some(&path)).unwrap();
     assert_eq!(index.entry_count(), 2);
     let results = index.search(&[1.0, 0.0, 0.0], 1);
     assert_eq!(results[0].id, "doc1");
@@ -251,6 +332,98 @@ async fn embed_mock_provider_unit_vectors() {
         "mock embeddings should be unit vectors, got norm {}",
         norm
     );
+}
+
+#[tokio::test]
+async fn embed_trace_shares_request_id_without_leaking_input() {
+    let input = "secret embed input";
+    let src = r#"
+use
+  data.embed
+
+fn main
+  id = data.embed("secret embed input")
+  say id
+"#;
+    let provider: forge::llm::BoxedEmbeddingProvider =
+        Arc::new(MockEmbeddingProvider::new("mock", 4));
+    let (result, log) = capture_embed_run(src, provider).await;
+    result.expect("embed succeeds");
+    assert_traced_request_and_response(&log, "embed", input);
+}
+
+#[tokio::test]
+async fn search_trace_shares_request_id_without_leaking_input() {
+    let input = "secret search query";
+    let src = r#"
+use
+  data.search
+
+fn main
+  results = data.search("secret search query", 1)
+  say "done"
+"#;
+    let provider: forge::llm::BoxedEmbeddingProvider =
+        Arc::new(MockEmbeddingProvider::new("mock", 4));
+    let (result, log) = capture_embed_run(src, provider).await;
+    result.expect("search succeeds");
+    assert_traced_request_and_response(&log, "search", input);
+}
+
+#[tokio::test]
+async fn failing_embedding_provider_traces_request_without_response() {
+    let input = "secret failing input";
+    let cases = [
+        (
+            "embed",
+            r#"
+use
+  data.embed
+
+fn main
+  id = data.embed("secret failing input")
+  say id
+"#,
+        ),
+        (
+            "search",
+            r#"
+use
+  data.search
+
+fn main
+  results = data.search("secret failing input", 1)
+  say "done"
+"#,
+        ),
+    ];
+
+    for (operation, src) in cases {
+        let provider: forge::llm::BoxedEmbeddingProvider = Arc::new(FailingEmbeddingProvider);
+        let (result, log) = capture_embed_run(src, provider).await;
+        result.expect_err("provider failure must fail the program");
+        let requests: Vec<_> = log
+            .iter()
+            .filter(|(name, _)| name == "llm_request")
+            .collect();
+        let responses: Vec<_> = log
+            .iter()
+            .filter(|(name, _)| name == "llm_response")
+            .collect();
+        assert_eq!(requests.len(), 1, "expected one llm_request: {log:?}");
+        assert!(
+            responses.is_empty(),
+            "failure must not emit llm_response: {log:?}"
+        );
+        assert_eq!(requests[0].1["operation"], operation);
+        assert_eq!(requests[0].1["prompt_len"], input.len());
+        for (_, frame) in &log {
+            assert!(
+                !frame.to_string().contains(input),
+                "trace frame leaked the input text: {frame}"
+            );
+        }
+    }
 }
 
 // ── HTTP Server Integration Tests ────────────────────────────────
@@ -396,4 +569,269 @@ async fn embed_persists_across_requests() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.unwrap();
     assert!(!body.is_empty(), "search should return results after embed");
+}
+
+// ── Vector index failure tests (#708) ────────────────────────────
+
+fn write_embed_config(dir: &Path) {
+    std::fs::write(
+        dir.join("forge.config.toml"),
+        r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[embeddings]
+provider = "mock"
+dimensions = 4
+"#,
+    )
+    .unwrap();
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    listener.local_addr().unwrap().port()
+}
+
+fn embed_serve_command(dir: &Path, program: &Path, port: u16) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.arg("serve")
+        .arg(program)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("FORGE_MOCK", "1")
+        .env_remove("FORGE_CONFIG")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_BUDGET");
+    cmd
+}
+
+async fn wait_for_embed_server(dir: &Path, program: &Path, port: u16) -> Child {
+    let mut child = embed_serve_command(dir, program, port)
+        .spawn()
+        .expect("spawn forge serve");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let listening = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("read server stdout")
+                .unwrap_or_default();
+            if line.starts_with("Listening on") {
+                break true;
+            }
+            if line.is_empty() {
+                break false;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if !listening {
+        drop(lines);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr).await;
+        }
+        panic!("forge serve exited before listening; stderr: {stderr}");
+    }
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
+    child
+}
+
+async fn stop_embed_serve(mut child: Child) -> String {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr).await;
+    }
+    stderr
+}
+
+#[tokio::test]
+async fn embed_into_unwritable_index_fails_handler_with_path() {
+    let dir = tempfile::tempdir().unwrap();
+    write_embed_config(dir.path());
+    let program = dir.path().join("main.forge");
+    std::fs::write(
+        &program,
+        r#"#! boundary: server
+use
+  data.embed
+
+endpoint embed() -> Text
+  id = data.embed("hello")
+  give id
+"#,
+    )
+    .unwrap();
+    let blocker = dir.path().join(".forge-data");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    // Match how `forge serve` spells the index path next to the program.
+    let vectors_path_str = dir
+        .path()
+        .join(".forge-data/vectors.json")
+        .display()
+        .to_string();
+    let port = free_port();
+
+    let child = wait_for_embed_server(dir.path(), &program, port).await;
+    let response = reqwest::get(format!("http://127.0.0.1:{port}/embed"))
+        .await
+        .expect("embed request");
+    assert_eq!(response.status(), 500);
+    let body = response.text().await.unwrap();
+    let _ = stop_embed_serve(child).await;
+    assert!(
+        body.contains(&vectors_path_str),
+        "handler error must name the vector index path '{vectors_path_str}': {body}"
+    );
+}
+
+#[tokio::test]
+async fn serve_with_damaged_vector_index_exits_without_listening() {
+    let dir = tempfile::tempdir().unwrap();
+    write_embed_config(dir.path());
+    let program = dir.path().join("main.forge");
+    std::fs::write(
+        &program,
+        r#"#! boundary: server
+endpoint ping() -> Text
+  give "pong"
+"#,
+    )
+    .unwrap();
+    let data_dir = dir.path().join(".forge-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let vectors_path = data_dir.join("vectors.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&vectors_path, damaged).unwrap();
+    // Match how `forge serve` spells the index path next to the program.
+    let vectors_path_str = dir
+        .path()
+        .join(".forge-data/vectors.json")
+        .display()
+        .to_string();
+    let port = free_port();
+
+    let mut child = embed_serve_command(dir.path(), &program, port)
+        .spawn()
+        .expect("spawn forge serve");
+    let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+        .await
+        .expect("forge serve must exit before listening")
+        .expect("wait for forge serve");
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout).await;
+    }
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr).await;
+    }
+
+    assert!(
+        status.code().is_some_and(|code| code != 0),
+        "damaged vector index must exit non-zero; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&vectors_path_str),
+        "stderr must name the damaged index '{vectors_path_str}': {stderr}"
+    );
+    assert!(
+        !stdout.contains("Listening on"),
+        "server must not listen with a damaged index: {stdout}"
+    );
+    assert_eq!(std::fs::read(&vectors_path).unwrap(), damaged);
+    assert!(
+        !data_dir.join("server.redb").exists(),
+        "a damaged index must fail before storage is opened"
+    );
+}
+
+#[tokio::test]
+async fn embed_into_unwritable_index_still_accounts_paid_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    let vectors_path = blocker.join("vectors.json");
+    let vectors_path_str = vectors_path.display().to_string();
+    let vector_index = Arc::new(tokio::sync::Mutex::new(
+        VectorIndex::new(4, Some(&vectors_path)).unwrap(),
+    ));
+    let tracker = forge::llm::cost_tracker::CostTracker::new(None, 100);
+    let provider: forge::llm::BoxedEmbeddingProvider = Arc::new(FailingWritePricedEmbedding);
+    let src = r#"
+use
+  data.embed
+
+fn main
+  id = data.embed("paid content")
+  say id
+"#;
+    let executor = TaskExecutor::new(parse_program(src), wiki_mock_registry(), None)
+        .with_cost_tracker(tracker.clone())
+        .with_embeddings(provider, vector_index.clone())
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("failed index write must fail the program");
+    match err {
+        forge::runtime::executor::RuntimeError::Storage { key, message } => {
+            assert_eq!(key, vectors_path_str);
+            assert!(
+                message.contains(&vectors_path_str),
+                "error must name path '{vectors_path_str}': {message}"
+            );
+        }
+        other => panic!("expected Storage error, got: {other:?}"),
+    }
+    assert_eq!(vector_index.lock().await.entry_count(), 0);
+    assert!(
+        (tracker.summary().total_cost_usd - 0.01).abs() < 1e-6,
+        "the paid embedding call must still be accounted"
+    );
+}
+
+struct FailingWritePricedEmbedding;
+
+#[async_trait::async_trait]
+impl EmbeddingProvider for FailingWritePricedEmbedding {
+    fn name(&self) -> &str {
+        "priced-embed"
+    }
+
+    fn embedding_dimensions(&self) -> usize {
+        4
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {
+        Ok(EmbeddingResponse {
+            embeddings: vec![vec![1.0, 0.0, 0.0, 0.0]],
+            model_used: "priced-embed-model".to_string(),
+            tokens_used: 10,
+            cost_usd: 0.01,
+        })
+    }
 }
