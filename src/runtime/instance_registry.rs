@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::runtime::agent::AgentContext;
 use crate::runtime::executor::{is_fatal_state_error, RuntimeError};
+use crate::runtime::task_owner::RunOwner;
 
 // Bound a long-running server while keeping recent ended children findable (#786).
 #[cfg(not(test))]
@@ -240,6 +241,17 @@ impl InstanceInfo {
 
 // ── Instance Registry ───────────────────────────────────────────────────────
 
+/// Detached children of one run owner, or of work with no owner (#651).
+#[derive(Default)]
+struct DetachedState {
+    detached: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
+    /// Finished detached handles moved out of `detached` so the system can
+    /// await them without losing a terminal child error (#602).
+    detached_finished: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
+    /// First terminal error of a finished detached child.
+    detached_terminal_error: Option<RuntimeError>,
+}
+
 /// Registry of all living agent instances, supporting lookup by ID, name, or alias.
 pub struct InstanceRegistry {
     by_id: HashMap<Uuid, InstanceInfo>,
@@ -248,18 +260,14 @@ pub struct InstanceRegistry {
     /// Version counter bumped on registry membership/status changes, so a
     /// waiter can observe an ending instance leaving without polling.
     changes: watch::Sender<u64>,
-    /// Handles for agents spawned at runtime from inside an agent handler
-    /// (fire-and-forget, issue #546). A system run must not end while any of
-    /// these is still running, so the spawn site records the handle here.
-    detached: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
-    /// Finished detached handles moved out of `detached` so the system can
-    /// await them without losing a terminal child error (#602).
-    detached_finished: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
-    /// First terminal error of a finished detached child.
-    detached_terminal_error: Option<RuntimeError>,
-    /// Set by the system monitor on normal completion (#624): later detached
-    /// handles are dropped instead of retained, so they run unobserved and are
-    /// never aborted by the shutdown path.
+    /// Detached-agent tracking per run owner, plus one entry for work with no
+    /// owner (#651): a system run must not end while any of its own detached
+    /// spawns is still running, so the spawn site records the handle here.
+    /// An entry is removed when its owner ends, so a long-lived registry
+    /// does not retain finished handles for runs that are gone.
+    /// Keyed by [`RunOwner::id`]; `None` is work with no owner.
+    detached: HashMap<Option<Uuid>, DetachedState>,
+    /// Set by `abort_detached`: nothing is retained for any owner.
     detached_closed: bool,
 }
 
@@ -280,9 +288,7 @@ impl InstanceRegistry {
             by_name: HashMap::new(),
             by_alias: HashMap::new(),
             changes,
-            detached: Vec::new(),
-            detached_finished: Vec::new(),
-            detached_terminal_error: None,
+            detached: HashMap::new(),
             detached_closed: false,
         }
     }
@@ -299,61 +305,86 @@ impl InstanceRegistry {
         self.changes.subscribe()
     }
 
+    /// The owner's entry, made on first use. `None` when nothing may be
+    /// retained any more: the handle is dropped and its task keeps running.
+    fn detached_entry(&mut self, owner: Option<&RunOwner>) -> Option<&mut DetachedState> {
+        if self.detached_closed || owner.is_some_and(|o| o.is_stopped() || o.detached_closed()) {
+            return None;
+        }
+        Some(self.detached.entry(owner.map(RunOwner::id)).or_default())
+    }
+
     /// Record a fire-and-forget spawn (issue #546) so the run can wait for it.
-    /// Finished handles are pruned first: only `System::start`'s wait loop calls
-    /// `detached_running`, so without this a long-lived server (`forge serve`,
-    /// one child per request) would grow the list for its whole life.
+    /// Finished handles of this owner are pruned first: only `System::start`'s
+    /// wait loop calls `detached_running`, so without this a long-lived
+    /// server (`forge serve`, one child per request) would grow the list for
+    /// its whole life.
     /// Finished handles are kept for the system to await, so their result —
     /// including a terminal error — is not lost (#602).
-    pub fn track_detached(&mut self, handle: tokio::task::JoinHandle<Result<(), RuntimeError>>) {
-        if self.detached_closed {
+    pub fn track_detached(
+        &mut self,
+        owner: Option<&RunOwner>,
+        handle: tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    ) {
+        let Some(state) = self.detached_entry(owner) else {
             // Dropping a JoinHandle detaches the task; it keeps running.
             return;
-        }
-        self.prune_detached();
-        self.detached.push(handle);
+        };
+        Self::prune_detached_state(state);
+        state.detached.push(handle);
         self.note_change();
     }
 
     /// Close detached tracking once the system monitor has consumed every
-    /// tracked handle and is about to exit (#624). A handle tracked after this
-    /// is neither retained nor aborted.
-    pub fn close_detached(&mut self) {
-        self.detached_closed = true;
+    /// tracked handle of this owner and is about to exit (#624). A handle
+    /// tracked after this is neither retained nor aborted.
+    pub fn close_detached(&mut self, owner: &RunOwner) {
+        owner.close_detached();
+        self.drop_detached(owner);
     }
 
-    /// How many tracked detached spawns are still running. Finished handles
-    /// move out of the running list so it does not grow for the life of the
-    /// run; the system awaits them from the finished list.
-    pub fn detached_running(&mut self) -> usize {
-        self.prune_detached();
-        self.detached.len()
+    /// Remove the entry of an owner whose run has ended (#651). Nothing comes
+    /// back for a stopped owner.
+    pub fn drop_detached(&mut self, owner: &RunOwner) {
+        self.detached.remove(&Some(owner.id()));
+    }
+
+    /// How many tracked detached spawns of this owner are still running.
+    /// Finished handles move out of the running list so it does not grow for
+    /// the life of the run; the system awaits them from the finished list.
+    pub fn detached_running(&mut self, owner: Option<&RunOwner>) -> usize {
+        let Some(state) = self.detached.get_mut(&owner.map(RunOwner::id)) else {
+            return 0;
+        };
+        Self::prune_detached_state(state);
+        state.detached.len()
     }
 
     /// Move finished handles into the list the system awaits. Keeping them
     /// separate preserves their results across pruning (#602).
-    fn prune_detached(&mut self) {
-        if self.detached_closed {
-            return;
-        }
-        let mut running = Vec::with_capacity(self.detached.len());
-        for handle in self.detached.drain(..) {
+    fn prune_detached_state(state: &mut DetachedState) {
+        let mut running = Vec::with_capacity(state.detached.len());
+        for handle in state.detached.drain(..) {
             if handle.is_finished() {
-                self.detached_finished.push(handle);
+                state.detached_finished.push(handle);
             } else {
                 running.push(handle);
             }
         }
-        self.detached = running;
+        state.detached = running;
     }
 
     /// Hand finished detached handles to the system monitor. They are already
     /// finished, so awaiting them does not block.
     pub fn take_detached_finished(
         &mut self,
+        owner: Option<&RunOwner>,
     ) -> Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>> {
-        self.prune_detached();
-        std::mem::take(&mut self.detached_finished)
+        let Some(state) = self.detached.get_mut(&owner.map(RunOwner::id)) else {
+            return Vec::new();
+        };
+        Self::prune_detached_state(state);
+        std::mem::take(&mut state.detached_finished)
     }
 
     /// Keep the first terminal detached child error (budget, retry limit, inbox
@@ -361,35 +392,57 @@ impl InstanceRegistry {
     /// stay discarded as before.
     pub fn record_detached_result(
         &mut self,
+        owner: Option<&RunOwner>,
         result: Result<Result<(), RuntimeError>, tokio::task::JoinError>,
     ) {
+        // Results queued while the lock was held (#844) can arrive when the
+        // owner has no entry.
+        let Some(state) = self.detached_entry(owner) else {
+            return;
+        };
         if let Ok(Err(e)) = result {
-            if detached_terminal(&e) && self.detached_terminal_error.is_none() {
-                self.detached_terminal_error = Some(e);
+            if detached_terminal(&e) && state.detached_terminal_error.is_none() {
+                state.detached_terminal_error = Some(e);
             }
         }
     }
 
     /// Take the stored detached terminal error, if one finished child raised it.
-    pub fn take_detached_terminal_error(&mut self) -> Option<RuntimeError> {
-        self.detached_terminal_error.take()
+    pub fn take_detached_terminal_error(
+        &mut self,
+        owner: Option<&RunOwner>,
+    ) -> Option<RuntimeError> {
+        self.detached
+            .get_mut(&owner.map(RunOwner::id))
+            .and_then(|state| state.detached_terminal_error.take())
     }
 
     /// Whether a finished detached handle is waiting for the system to await it.
-    pub fn has_finished_detached(&self) -> bool {
-        !self.detached_finished.is_empty()
+    pub fn has_finished_detached(&self, owner: Option<&RunOwner>) -> bool {
+        self.detached
+            .get(&owner.map(RunOwner::id))
+            .is_some_and(|state| !state.detached_finished.is_empty())
     }
 
     /// Abort every tracked detached spawn and return the handles so the
     /// caller can await their termination when the system stops on an error.
+    /// Covers every owner.
     pub fn abort_detached(&mut self) -> Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>> {
-        self.close_detached();
-        let mut detached = std::mem::take(&mut self.detached);
-        detached.append(&mut self.detached_finished);
-        for handle in &detached {
+        self.detached_closed = true;
+        let mut handles = Vec::new();
+        for (_, mut state) in self.detached.drain() {
+            handles.append(&mut state.detached);
+            handles.append(&mut state.detached_finished);
+        }
+        for handle in &handles {
             handle.abort();
         }
-        detached
+        handles
+    }
+
+    #[cfg(test)]
+    fn has_detached_entry(&self, owner: Option<&RunOwner>) -> bool {
+        self.detached.contains_key(&owner.map(RunOwner::id))
     }
 
     /// Register a new agent instance with an optional alias. Returns the generated instance ID.
@@ -827,14 +880,13 @@ mod tests {
             while !finished.is_finished() {
                 tokio::task::yield_now().await;
             }
-            reg.track_detached(finished);
+            reg.track_detached(None, finished);
         }
 
         let running = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
-        reg.track_detached(running);
+        reg.track_detached(None, running);
 
-        assert_eq!(reg.detached.len(), 1);
-        assert_eq!(reg.detached_running(), 1);
+        assert_eq!(reg.detached_running(None), 1);
     }
 
     /// #624 decision 9: after the system monitor closes detached tracking, a
@@ -843,7 +895,8 @@ mod tests {
     #[tokio::test]
     async fn track_detached_after_close_drops_handle_and_keeps_lists_empty() {
         let mut reg = InstanceRegistry::new();
-        reg.close_detached();
+        let owner = crate::runtime::task_owner::RunOwner::new();
+        reg.close_detached(&owner);
 
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_flag = ran.clone();
@@ -851,11 +904,11 @@ mod tests {
             ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         });
-        reg.track_detached(handle);
+        reg.track_detached(Some(&owner), handle);
 
-        assert_eq!(reg.detached_running(), 0);
-        assert!(!reg.has_finished_detached());
-        assert!(reg.take_detached_finished().is_empty());
+        assert_eq!(reg.detached_running(Some(&owner)), 0);
+        assert!(!reg.has_finished_detached(Some(&owner)));
+        assert!(reg.take_detached_finished(Some(&owner)).is_empty());
         assert!(reg.abort_detached().is_empty());
 
         while !ran.load(std::sync::atomic::Ordering::SeqCst) {
@@ -869,15 +922,15 @@ mod tests {
     async fn track_detached_after_abort_retains_nothing() {
         let mut reg = InstanceRegistry::new();
         let running = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
-        reg.track_detached(running);
+        reg.track_detached(None, running);
         let aborted = reg.abort_detached();
         assert_eq!(aborted.len(), 1);
 
         let later = tokio::spawn(async { Ok(()) });
-        reg.track_detached(later);
-        assert_eq!(reg.detached_running(), 0);
-        assert!(!reg.has_finished_detached());
-        assert!(reg.take_detached_finished().is_empty());
+        reg.track_detached(None, later);
+        assert_eq!(reg.detached_running(None), 0);
+        assert!(!reg.has_finished_detached(None));
+        assert!(reg.take_detached_finished(None).is_empty());
         assert!(reg.abort_detached().is_empty());
 
         for handle in aborted {
@@ -899,19 +952,19 @@ mod tests {
         while !first.is_finished() {
             tokio::task::yield_now().await;
         }
-        reg.track_detached(first);
+        reg.track_detached(None, first);
 
         let second = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
-        reg.track_detached(second);
-        assert_eq!(reg.detached_running(), 1);
+        reg.track_detached(None, second);
+        assert_eq!(reg.detached_running(None), 1);
 
-        let finished = reg.take_detached_finished();
+        let finished = reg.take_detached_finished(None);
         assert_eq!(finished.len(), 1);
         for handle in finished {
-            reg.record_detached_result(handle.await);
+            reg.record_detached_result(None, handle.await);
         }
         let err = reg
-            .take_detached_terminal_error()
+            .take_detached_terminal_error(None)
             .expect("the finished child's storage error must survive pruning");
         assert!(
             matches!(err, RuntimeError::Storage { ref key, .. } if key == "agent:worker:memory"),
@@ -930,12 +983,93 @@ mod tests {
         while !first.is_finished() {
             tokio::task::yield_now().await;
         }
-        reg.track_detached(first);
-        let finished = reg.take_detached_finished();
+        reg.track_detached(None, first);
+        let finished = reg.take_detached_finished(None);
         for handle in finished {
-            reg.record_detached_result(handle.await);
+            reg.record_detached_result(None, handle.await);
         }
-        assert!(reg.take_detached_terminal_error().is_none());
+        assert!(reg.take_detached_terminal_error(None).is_none());
+        reg.abort_detached();
+    }
+
+    /// #651: detached tracking is per owner. B's child fails with a budget
+    /// error while A's child still runs; A's normal end closes only A's
+    /// entry, B's error still reaches B, and a terminal stop of A drops A's
+    /// entry while B's stays.
+    #[tokio::test]
+    async fn detached_tracking_is_per_owner() {
+        use crate::runtime::task_owner::RunOwner;
+
+        let mut reg = InstanceRegistry::new();
+        let owner_a = RunOwner::new();
+        let owner_b = RunOwner::new();
+
+        let b_child = tokio::spawn(async {
+            Err::<(), RuntimeError>(RuntimeError::BudgetExceeded {
+                spent: 2.0,
+                budget: 1.0,
+            })
+        });
+        while !b_child.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        reg.track_detached(Some(&owner_b), b_child);
+
+        let a_child = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
+        reg.track_detached(Some(&owner_a), a_child);
+        assert_eq!(reg.detached_running(Some(&owner_a)), 1);
+        assert_eq!(reg.detached_running(Some(&owner_b)), 0);
+
+        // A ends normally: only A's entry closes.
+        reg.close_detached(&owner_a);
+        assert!(!reg.has_detached_entry(Some(&owner_a)));
+        assert!(reg.has_detached_entry(Some(&owner_b)));
+
+        let finished = reg.take_detached_finished(Some(&owner_b));
+        assert_eq!(finished.len(), 1);
+        for handle in finished {
+            reg.record_detached_result(Some(&owner_b), handle.await);
+        }
+        assert!(
+            matches!(
+                reg.take_detached_terminal_error(Some(&owner_b)),
+                Some(RuntimeError::BudgetExceeded { .. })
+            ),
+            "B must get its own child's budget error"
+        );
+        assert!(reg.take_detached_terminal_error(Some(&owner_a)).is_none());
+
+        // A handle tracked for A after its close is dropped, not retained.
+        let later_a = tokio::spawn(async { Ok(()) });
+        reg.track_detached(Some(&owner_a), later_a);
+        assert_eq!(reg.detached_running(Some(&owner_a)), 0);
+        assert!(!reg.has_detached_entry(Some(&owner_a)));
+
+        // Terminal stop of A drops A's entry; B's entry stays.
+        let stop_a = RunOwner::new();
+        let stay_b = RunOwner::new();
+        let _stop_child = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
+        reg.track_detached(Some(&stop_a), _stop_child);
+        let _stay_child = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
+        reg.track_detached(Some(&stay_b), _stay_child);
+        assert!(reg.has_detached_entry(Some(&stop_a)));
+        stop_a.seal();
+        reg.drop_detached(&stop_a);
+        assert!(!reg.has_detached_entry(Some(&stop_a)));
+        assert!(reg.has_detached_entry(Some(&stay_b)));
+        assert_eq!(reg.detached_running(Some(&stay_b)), 1);
+        let later_stop = tokio::spawn(async { Ok(()) });
+        reg.track_detached(Some(&stop_a), later_stop);
+        assert_eq!(reg.detached_running(Some(&stop_a)), 0);
+        assert!(!reg.has_detached_entry(Some(&stop_a)));
+
+        // A sealed owner accepts no tracking either.
+        let sealed = RunOwner::new();
+        sealed.seal();
+        let sealed_child = tokio::spawn(async { Ok(()) });
+        reg.track_detached(Some(&sealed), sealed_child);
+        assert!(!reg.has_detached_entry(Some(&sealed)));
+
         reg.abort_detached();
     }
 

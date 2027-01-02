@@ -1480,21 +1480,21 @@ async fn finished_detached_child_followed_by_another_spawn_keeps_its_error() {
     while !first.is_finished() {
         tokio::task::yield_now().await;
     }
-    registry.track_detached(first);
+    registry.track_detached(None, first);
 
     // Tracking the next child prunes the first (finished) handle. Its result
     // must survive in the finished list instead of being dropped.
     let second = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
-    registry.track_detached(second);
-    assert_eq!(registry.detached_running(), 1);
+    registry.track_detached(None, second);
+    assert_eq!(registry.detached_running(None), 1);
 
-    let finished = registry.take_detached_finished();
+    let finished = registry.take_detached_finished(None);
     assert_eq!(finished.len(), 1);
     for handle in finished {
-        registry.record_detached_result(handle.await);
+        registry.record_detached_result(None, handle.await);
     }
     let err = registry
-        .take_detached_terminal_error()
+        .take_detached_terminal_error(None)
         .expect("the first child's terminal error must be preserved");
     assert!(
         matches!(err, RuntimeError::BudgetExceeded { .. }),

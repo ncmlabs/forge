@@ -475,7 +475,7 @@ impl AgentLifecycle {
                     return Err(AgentLifecycleError::Terminated(alias.to_string()));
                 }
             };
-            registry.track_detached(handle);
+            registry.track_detached(Some(&owner), handle);
             let bus_guard = bus_guard.downgrade();
             drop(registry);
             return Ok(Some((
@@ -511,7 +511,7 @@ impl AgentLifecycle {
             cleanup.finish().await;
             result
         });
-        registry.track_detached(handle);
+        registry.track_detached(None, handle);
         let bus_guard = bus_guard.downgrade();
         drop(registry);
         Ok(Some((

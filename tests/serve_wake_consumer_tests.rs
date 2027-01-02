@@ -765,8 +765,8 @@ async fn repeated_wakes_spawning_children_leave_no_owned_ids_or_subscribers() {
         let mut reg = instance_registry.write().await;
         reg.find_by_name("worker").is_empty()
             && reg.find_by_name("starter").is_empty()
-            && reg.detached_running() == 0
-            && !reg.has_finished_detached()
+            && reg.detached_running(Some(&system_owner)) == 0
+            && !reg.has_finished_detached(Some(&system_owner))
             && system_owner.owned_instances().is_empty()
     })
     .await;
@@ -810,8 +810,8 @@ async fn repeated_wakes_spawning_children_leave_no_owned_ids_or_subscribers() {
     .await;
     wait_for_timeout("owned ids and detached handles to drain", || async {
         let mut reg = instance_registry.write().await;
-        reg.detached_running() == 0
-            && !reg.has_finished_detached()
+        reg.detached_running(Some(&system_owner)) == 0
+            && !reg.has_finished_detached(Some(&system_owner))
             && system_owner.owned_instances().is_empty()
     })
     .await;
@@ -888,6 +888,13 @@ async fn wake_after_last_agent_ended_is_tracked_and_consumed_until_server_stops(
     )
     .await;
 
+    let system_owner = wired
+        .stop
+        .owners
+        .last()
+        .expect("system owner")
+        .owner
+        .clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test server");
@@ -940,7 +947,10 @@ async fn wake_after_last_agent_ended_is_tracked_and_consumed_until_server_stops(
         tokio::task::yield_now().await;
     }
     assert_eq!(
-        instance_registry.write().await.detached_running(),
+        instance_registry
+            .write()
+            .await
+            .detached_running(Some(&system_owner)),
         1,
         "the serve monitor must keep the woken agent's handle"
     );
@@ -956,8 +966,8 @@ async fn wake_after_last_agent_ended_is_tracked_and_consumed_until_server_stops(
     tokio::time::advance(Duration::from_millis(60)).await;
     wait_for("serve monitor to consume the woken result", || async {
         let mut reg = instance_registry.write().await;
-        reg.detached_running() == 0
-            && !reg.has_finished_detached()
+        reg.detached_running(Some(&system_owner)) == 0
+            && !reg.has_finished_detached(Some(&system_owner))
             && reg.find_by_name("worker").is_empty()
     })
     .await;

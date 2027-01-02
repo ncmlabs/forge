@@ -46,6 +46,12 @@ struct Inner {
 pub struct RunOwner {
     inner: Arc<Mutex<Inner>>,
     stopped: Arc<AtomicBool>,
+    /// Identity of this run, used to key its detached-agent entries in the
+    /// shared registry (#651). Random, so a new owner never reuses the id of
+    /// an owner that has gone.
+    id: Uuid,
+    /// The system monitor has read its last detached result (#624).
+    detached_closed: Arc<AtomicBool>,
 }
 
 impl Default for RunOwner {
@@ -114,7 +120,23 @@ impl RunOwner {
                 stop_tx: watch::channel(false).0,
             })),
             stopped: Arc::new(AtomicBool::new(false)),
+            id: Uuid::new_v4(),
+            detached_closed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// This run's stable identity, for keying per-owner registry state.
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// Set and read only under the instance registry's lock.
+    pub(crate) fn close_detached(&self) {
+        self.detached_closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn detached_closed(&self) -> bool {
+        self.detached_closed.load(Ordering::Acquire)
     }
 
     pub fn admission(&self) -> Admission {
@@ -395,6 +417,10 @@ impl RunOwner {
             if let Ok(mut bus) = tokio::time::timeout_at(deadline_at, bus.write()).await {
                 bus.prune_closed();
             }
+        }
+        // Sealed above, so nothing is tracked for this owner any more (#651).
+        if let Ok(mut registry) = tokio::time::timeout_at(deadline_at, registry.write()).await {
+            registry.drop_detached(self);
         }
         let inner = lock_inner(&self.inner);
         outstanding + inner.owned.len() + inner.abandoned.len()
