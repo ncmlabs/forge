@@ -162,6 +162,20 @@ fn assert_forge_snippets_clean(doc: &str, at_least: usize) {
 }
 
 #[test]
+fn every_toml_snippet_parses() {
+    let mut count = 0;
+    for doc in [CARD, README, "docs/forge-reference.md"] {
+        for block in blocks_with_info(doc, "toml") {
+            count += 1;
+            if let Err(e) = toml::from_str::<toml::Table>(&block.source) {
+                panic!("{doc}:{}: {e}", block.line);
+            }
+        }
+    }
+    assert!(count > 0, "no toml snippets found");
+}
+
+#[test]
 fn every_forge_error_snippet_fails() {
     let expected = blocks_with_info(CARD, "forge-error");
     assert!(

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The reference matches the program again (#925): the configuration file is
+  `forge.config.toml`, environment variables are written `"${NAME}"`, and the
+  example configurations are valid TOML, which a test now checks for every TOML
+  example. Also corrected: the data of `forge test --expect --json`, the output
+  of `proc.exit`, `forge trace` and usage errors, and the commands without a
+  schema.
+
 ## [0.3.0] - 2027-01-02
 
 Agent-Native FORGE: a language an agent can learn from one page and check
