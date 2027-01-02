@@ -29,6 +29,8 @@
 //! | E172        | build                 |
 //! | E173        | resolution checker    |
 //! | E174        | resolution checker    |
+//! | E175        | resolution checker    |
+//! | E176        | resolution checker    |
 //!
 //! Warnings use the same range prefixed with `W` instead of `E`.
 
@@ -2091,6 +2093,56 @@ pool helpers
 
 fn main
   say helpers("ask", "hi")"#,
+    },
+    CodeInfo {
+        code: "E175",
+        title: "call argument binding error",
+        explain: r#"A call to a `task`, `pure` or `flow` binds its arguments to the callee's declared parameters. Positional arguments fill parameters in declaration order, and a labeled argument goes to the parameter with that name. Arguments are evaluated in source order. A label that names no parameter, a parameter given more than once, a positional argument after a labeled one, a missing argument and too many arguments are `E175`. The message names the callee and the parameter. The runtime applies the same rules, so an unchecked program fails with the same error instead of binding by position. Type constructors, pools, skills and built-in functions follow their own rules.
+
+Wrong:
+pure minus
+  needs a: Number, b: Number
+  gives Number
+  do
+    give a - b
+
+fn main
+  say minus(1)
+
+Right:
+pure minus
+  needs a: Number, b: Number
+  gives Number
+  do
+    give a - b
+
+fn main
+  say minus(b: 1, a: 10)"#,
+    },
+    CodeInfo {
+        code: "E176",
+        title: "call argument type mismatch",
+        explain: r#"A `task`, `pure` or `flow` call argument whose type is certain and cannot be the parameter's declared type is `E176`. The message names the callee, the parameter, the argument type and the declared type. An argument of unknown type is accepted, and the runtime does not check types at call sites. Type constructors, pools, skills and built-in functions follow their own rules.
+
+Wrong:
+pure minus
+  needs a: Number, b: Number
+  gives Number
+  do
+    give a - b
+
+fn main
+  say minus("ten", 1)
+
+Right:
+pure minus
+  needs a: Number, b: Number
+  gives Number
+  do
+    give a - b
+
+fn main
+  say minus(10, 1)"#,
     },
 ];
 

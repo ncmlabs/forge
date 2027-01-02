@@ -7,7 +7,7 @@ agent ai_opponent
     difficulty: Text
     wins: Number
 
-  on request_move(board: Text)
+  on request_move(board: Text[9])
     analysis = reason "Analyze this tic-tac-toe board and pick the best move for O: {board}"
     when analysis.sure -> give analysis
     when analysis.unsure -> give pick_random(board)

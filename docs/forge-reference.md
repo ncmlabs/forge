@@ -825,7 +825,7 @@ This section describes all expression types in FORGE, ordered by precedence from
 
 **Syntax:** `expr >> expr >> expr`
 
-Chains expressions left-to-right, passing the result of each expression as input to the next. The previous result is bound to the `_pipe` variable.
+Chains expressions left-to-right, passing the result of each expression as input to the next. The previous result is bound to the `_pipe` variable, which the receiving call passes explicitly as an ordinary argument (there is no implicit argument injection).
 
 **Use case:** Create data transformation pipelines and multi-step workflows.
 
@@ -1039,7 +1039,25 @@ search "{company_name} financial results {year}"
 
 **Syntax:** `task_name(arg1, arg2)` | `task_name(label: arg1, label: arg2)`
 
-Invokes a task or function with positional or labeled arguments.
+Invokes a task, pure function or flow and binds its arguments to the declared
+`needs` parameters:
+
+- A positional argument fills the next parameter in declaration order.
+  Positional arguments must come before any labeled argument.
+- A labeled argument (`name: value`) binds to the parameter named `name`.
+- Every parameter must be given exactly once; an unknown label, a repeated
+  parameter, a missing argument, too many arguments and a positional argument
+  after a labeled one are `E175` errors.
+- Arguments are evaluated left to right in source order, before binding, even
+  when labels reorder them.
+
+`forge check` reports binding faults as `E175` and an argument whose certain
+type does not match the declared parameter type as `E176`; an argument of
+unknown type is accepted. The runtime applies the same binding rules
+(`call_argument_error`), so an unchecked program fails with the same message
+instead of binding by position. There is no runtime type check at a call site.
+Type constructors, pools (argument counts are `E174`), skills and built-in
+calls follow their own rules.
 
 **Examples:**
 ```
@@ -1050,6 +1068,8 @@ evaluate(input: user_response, rubric: evaluation_criteria)
 fetch_data(source: "database", filter: active_only)
 
 calculate_score(evidence, confidence, weight: 0.8)
+
+minus(b: 1, a: 10)
 ```
 
 ## 10. POSTFIX
@@ -3557,7 +3577,7 @@ The `match` construct forces structural dispatch, which clears the taint on each
 
 Without this enforcement, an LLM hallucination could propagate silently through a program and be returned as authoritative output. By requiring explicit confidence dispatch, FORGE guarantees that every oracle result is acknowledged as uncertain before it can influence program output. This is a compile-time guarantee, not a runtime check.
 
-### Resolution Checks (E160–E164, E168)
+### Resolution Checks (E160–E164, E168, E175–E176)
 
 Dispatching on a name that cannot exist is the same silent-failure class: the code reads as if it works and never does. The resolution checker (`src/checker/resolution_checker.rs`) rejects the shapes below.
 
@@ -3569,10 +3589,22 @@ Dispatching on a name that cannot exist is the same silent-failure class: the co
 | `E163` | Raw interpolation `{!expr}`, removed in v0.3 with the `Html` type (see "Templates"). Checked in every expression slot, including declaration-level ones such as `schedule` prompts, `knowledge store`, `subscribe ... where` and `requires` |
 | `E164` | The `Html` type name, removed in v0.3 with the `Html` type. `Html` parses as a custom type name, so it is rejected by name in every type slot of a declaration — `needs`/`gives` (including `flow`), params, payloads, fields, contract returns and arrays |
 | `E168` | A plain name read where no parameter, binding, loop variable, pattern binding, `_pipe`, memory/lifecycle/state name, known event field, pool or runtime namespace can have bound it on any path first. In a task's `if fails` block only the task's parameters and names bound inside the block are in scope; a name bound in the body is reported with a help saying the body may fail before binding it. Reported once per name per body, with the closest in-scope name or runtime namespace within edit distance 2 as a suggestion |
+| `E175` | A call to a declared `task`, `pure` or `flow` whose arguments do not bind to its `needs` parameters: an unknown label, a parameter given twice, a positional argument after a labeled one, a missing argument or too many arguments. Reported once per fault; the message names the callee and the parameter |
+| `E176` | A call argument whose inferred type is certain and cannot be the parameter's declared type. The message names the callee, parameter, argument type and declared type. An argument of unknown type is accepted, array sizes are ignored, and the runtime does not check types at call sites |
 
 The scrutinee's value set is known in exactly three cases: it is bound from `classify ... into [labels]` (the value set is the labels), it is bound from a call to a `pure`/`task` whose every `give` is a Text literal, or it is bound from a call to a declared type name (the value set is that record's `_type`). Anything else — a parameter, an oracle result, a field — is not flagged, so legitimate tag matching keeps working.
 
 Patterns naming a declared or built-in type are never flagged, and neither are `_` or bindings. `E160` suggests the closest declared name within edit distance 2; `E168` suggests the closest name in scope or runtime namespace within edit distance 2.
+
+`E175` and `E176` apply to calls whose target is a declared `task`, `pure` or
+`flow` — not type constructors, pools, skills or built-ins. Binding is shared
+between the checker and the runtime (`bind_call_args` in `src/ast.rs`):
+positional arguments fill the declared `needs` parameters in order and must
+precede labeled arguments; labeled arguments bind by parameter name; every
+argument is evaluated in source order before binding. When binding succeeds and
+an argument's certain type differs from the parameter's declared type, `E176`
+is reported on the argument value. A value whose type is unknown (for example a
+`_pipe` value) or a parameter whose type is unknown is accepted.
 
 For `E168` the runtime is the reference for what is in scope: parameters, bindings, loop variables, pattern bindings, `_pipe`, memory, lifecycle and state names, event fields, event-bus `argN` (`arg0`, `arg1`, ...), pool `arg_N` (`arg_0`, `arg_1`, ...) and runtime namespaces. The check accepts both forms in every handler where one can occur (`arg_N` in every handler, `argN` in event handlers but not `on start` or timer `.expired` handlers) and does not follow which way an event arrives. A name bound on only one branch, or in an earlier loop pass, is not reported. An assignment reads its right side before binding its left, so `x = x + 1` reports the right-hand `x`. A name that is not declared is also reported inside `try ... or`, although the run would use the fallback. A declared event's fields are known only when no webhook emits the event and every `emit` statement or session hook of it uses declared labels only; names are not reported in a handler or `subscribe ... where` filter whose event payload is unknown, including any declared event in a composed source (a `#! boundary:` directive or an `import`), because a sibling may emit more fields. Reserved warden events, a declared `ApprovalResponse` (whose approval webhook delivers `request_id`, `approved` and `comment`; an `emit` carries only what it writes), a schedule's `prompt`, lifecycle `start` and timer `.expired` events keep their known fields. If an agent's `lifecycle` `states` block is not declared here, names are not reported in its handlers, `requires` or stuck policy, because `lifecycle` and the state names are not bound until that block is visible (for example in a merged check). `clock.now()` and `time.now()` are not built-ins and are reported. Not reported, because whether the name is bound depends on the path the program takes, are a timer `context` when the timer was started without one and a declared event field that an `emit` leaves out. Unknown namespace members, methods and properties are `E173` (below), not `E168`.
 
@@ -4557,6 +4589,8 @@ Diagnostics have a fixed order: by file in the order given, then by source posit
 | `E172` | build (skill in a built program) |
 | `E173` | resolution checker (unknown built-in function or method) |
 | `E174` | resolution checker (pool call argument count) |
+| `E175` | resolution checker (call argument binding error) |
+| `E176` | resolution checker (call argument type mismatch) |
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 
