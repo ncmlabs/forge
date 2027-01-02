@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
+Agent-Native FORGE: a language an agent can learn from one page and check
+through the command line. Four groups of changes can break a v0.2.0 program:
+confidence is measured or unknown (#814), `when` lines on the same level in
+`fn main` and endpoints are one block (#863), uncertain values must be handled
+in more places (#871), and the web stack (`Html`, `html.*`, `markdown.render`,
+static files, `serve --watch`) left the core (#485). The entries marked
+**Breaking** and the Removed section say what to change.
+
+Still open: the authoring benchmark (#483) has no results for Claude yet, and
+the local model has only its first baseline.
+
 ### Added
 - Checker warning `W091` (#880): a warden policy or an agent's
   `warden_override` policy that answers with `restart` or `replace` and has
