@@ -1115,6 +1115,125 @@ pub struct CallArg {
     pub value: Spanned<Expr>,
 }
 
+/// One malformed task, pure or flow call argument, with the span to report.
+pub struct CallArgError {
+    pub message: String,
+    pub span: Span,
+}
+
+/// Bind a task, pure or flow call's arguments to its declared parameters.
+/// Positional arguments fill parameters in declaration order and must come
+/// before any labeled argument; a labeled argument binds by name. Returns each
+/// parameter's index into `args`. Shared by the checker and the runtime so
+/// both reject the same calls and name the callee and parameter.
+pub fn bind_call_args(
+    callee: &str,
+    params: &[Spanned<Param>],
+    args: &[Spanned<CallArg>],
+    call_span: Span,
+) -> Result<Vec<usize>, Vec<CallArgError>> {
+    let parameter_list = || {
+        if params.is_empty() {
+            "no parameters".to_string()
+        } else {
+            params
+                .iter()
+                .map(|param| format!("`{}`", param.node.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let mut bound: Vec<Option<usize>> = vec![None; params.len()];
+    let mut errors = Vec::new();
+    let mut next_positional = 0usize;
+    let mut last_label: Option<&Spanned<String>> = None;
+    let mut too_many = false;
+
+    for (arg_index, arg) in args.iter().enumerate() {
+        match &arg.node.label {
+            Some(label) => {
+                last_label = Some(label);
+                let name = label.node.as_str();
+                let Some(param_index) = params.iter().position(|param| param.node.name == name)
+                else {
+                    errors.push(CallArgError {
+                        message: format!(
+                            "call to `{callee}`: unknown parameter `{name}` (expected {})",
+                            parameter_list()
+                        ),
+                        span: label.span,
+                    });
+                    continue;
+                };
+                if bound[param_index].is_some() {
+                    errors.push(CallArgError {
+                        message: format!(
+                            "call to `{callee}`: parameter `{name}` given more than once"
+                        ),
+                        span: label.span,
+                    });
+                } else {
+                    bound[param_index] = Some(arg_index);
+                }
+            }
+            None => {
+                if let Some(label) = last_label {
+                    errors.push(CallArgError {
+                        message: format!(
+                            "call to `{callee}`: positional argument after labeled argument `{}`",
+                            label.node
+                        ),
+                        span: arg.span,
+                    });
+                } else if next_positional < params.len() {
+                    bound[next_positional] = Some(arg_index);
+                    next_positional += 1;
+                } else if !too_many {
+                    too_many = true;
+                    let got = args.len();
+                    errors.push(CallArgError {
+                        message: if params.is_empty() {
+                            format!(
+                                "call to `{callee}`: too many arguments: expected no arguments, got {got}"
+                            )
+                        } else {
+                            let expected = params.len();
+                            let noun = if expected == 1 {
+                                "argument"
+                            } else {
+                                "arguments"
+                            };
+                            format!(
+                                "call to `{callee}`: too many arguments: expected {expected} {noun} ({}), got {got}",
+                                parameter_list()
+                            )
+                        },
+                        span: arg.span,
+                    });
+                }
+            }
+        }
+    }
+
+    for (param_index, slot) in bound.iter().enumerate() {
+        if slot.is_none() {
+            let name = &params[param_index].node.name;
+            errors.push(CallArgError {
+                message: format!("call to `{callee}`: missing argument for parameter `{name}`"),
+                span: call_span,
+            });
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(bound
+        .into_iter()
+        .map(|slot| slot.expect("validated argument bound"))
+        .collect())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnowledgeArgKind {
     Text,

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Calls to `task`, `pure` and `flow` bind labeled arguments by parameter name
+  and are checked against the declared parameters (#921). Arguments evaluate in
+  source order and positional arguments fill `needs` parameters in declaration
+  order, so `f(b: 1, a: 10)` fills `a` with 10 and `b` with 1 instead of binding
+  by position. `forge check` reports binding faults as `E175` and a certain
+  argument type mismatch as `E176`; arguments of unknown type stay accepted.
+  **Breaking:** a missing, extra or unknown argument, a repeated parameter or a
+  positional argument after a labeled one is now rejected; the runtime applies
+  the same binding rules to unchecked programs. Pools (`E174`), type
+  constructors, skills and built-in calls keep their own argument rules.
+
 ## [0.3.0] - 2027-01-02
 
 Agent-Native FORGE: a language an agent can learn from one page and check

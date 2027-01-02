@@ -60,6 +60,9 @@ pub enum RuntimeError {
     #[error("not callable: {name}")]
     NotCallable { name: String },
 
+    #[error("{0}")]
+    CallArgumentError(String),
+
     #[error("call depth limit of {limit} exceeded: function '{function}'{location}")]
     CallDepthExceeded {
         function: String,
@@ -2347,6 +2350,7 @@ impl TaskExecutor {
             RuntimeError::TypeError { .. } => "type_error",
             RuntimeError::NoMainFunction => "no_main_function",
             RuntimeError::NotCallable { .. } => "not_callable",
+            RuntimeError::CallArgumentError(_) => "call_argument_error",
             RuntimeError::CallDepthExceeded { .. } => "call_depth_exceeded",
             RuntimeError::DivisionByZero => "division_by_zero",
             RuntimeError::IndexOutOfBounds { .. } => "index_out_of_bounds",
@@ -2392,6 +2396,7 @@ impl TaskExecutor {
             | RuntimeError::TypeError { .. }
             | RuntimeError::NoMainFunction
             | RuntimeError::NotCallable { .. }
+            | RuntimeError::CallArgumentError(_)
             | RuntimeError::CallDepthExceeded { .. }
             | RuntimeError::DivisionByZero
             | RuntimeError::IndexOutOfBounds { .. }
@@ -4934,12 +4939,33 @@ impl TaskExecutor {
                     }
 
                     if let Some(task_decl) = self.task_map.get(name).cloned() {
+                        let arg_vals = Self::bind_call_values(
+                            name,
+                            &task_decl.needs,
+                            &call.args,
+                            arg_vals,
+                            call.name.span,
+                        )?;
                         self.call_task_at(&task_decl, arg_vals, call.name.span)
                             .await
                     } else if let Some(pure_decl) = self.pure_map.get(name).cloned() {
+                        let arg_vals = Self::bind_call_values(
+                            name,
+                            &pure_decl.needs,
+                            &call.args,
+                            arg_vals,
+                            call.name.span,
+                        )?;
                         self.call_pure_at(&pure_decl, arg_vals, call.name.span)
                             .await
                     } else if let Some(flow_decl) = self.flow_map.get(name).cloned() {
+                        let arg_vals = Self::bind_call_values(
+                            name,
+                            &flow_decl.needs,
+                            &call.args,
+                            arg_vals,
+                            call.name.span,
+                        )?;
                         self.call_flow_at(&flow_decl, arg_vals, call.name.span)
                             .await
                     } else if let Some(pool_decl) = self.pool_map.get(name).cloned() {
@@ -5651,6 +5677,32 @@ impl TaskExecutor {
         }
     }
     // ── Task/Pure call helpers ─────────────────────────────────────────────────
+
+    /// Apply the language's call binding rules to already evaluated arguments,
+    /// returning values ordered by parameter. Type constructors, pools and
+    /// built-ins do not go through these rules.
+    fn bind_call_values(
+        callee: &str,
+        params: &[Spanned<Param>],
+        call_args: &[Spanned<CallArg>],
+        args: Vec<ConfidentValue>,
+        call_span: Span,
+    ) -> Result<Vec<ConfidentValue>, RuntimeError> {
+        let order = bind_call_args(callee, params, call_args, call_span).map_err(|errors| {
+            RuntimeError::CallArgumentError(
+                errors
+                    .into_iter()
+                    .next()
+                    .map(|error| error.message)
+                    .unwrap_or_else(|| format!("call to `{callee}`: invalid arguments")),
+            )
+        })?;
+        let mut slots: Vec<Option<ConfidentValue>> = args.into_iter().map(Some).collect();
+        Ok(order
+            .into_iter()
+            .map(|index| slots[index].take().expect("bound argument present"))
+            .collect())
+    }
 
     fn bind_task_params(env: &mut Env, decl: &TaskDecl, args: &[ConfidentValue]) {
         for (i, param) in decl.needs.iter().enumerate() {

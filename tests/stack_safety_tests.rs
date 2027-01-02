@@ -542,9 +542,13 @@ fn ten_thousand_repetitions_of_flat_forms_check_without_aborting() {
         vec!["1"; n].join(", ")
     ));
     // Long argument list.
+    let params = (0..n)
+        .map(|i| format!("a{i}: Number"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
     assert_checks_cleanly(&format!(
-        "pure g\n  needs a: Number\n  gives Number\n  do\n    give a\n\nfn main\n  x = g({})\n  say x\n",
-        vec!["1"; n].join(", ")
+        "pure g\n  needs {params}\n  gives Number\n  do\n    give a0\n\nfn main\n  x = g({args})\n  say x\n",
     ));
     // Template with many parts.
     assert_checks_cleanly(&format!(

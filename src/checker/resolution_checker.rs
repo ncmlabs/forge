@@ -7,6 +7,8 @@
 // E164: the `Html` type, removed in v0.3 (#485).
 // E168: a plain name that is read before any path can bind it.
 // E171: a `give` whose type is certain and cannot be the declared `gives`.
+// E175: call arguments that do not bind to the callee's parameters.
+// E176: a call argument whose certain type cannot be the parameter's type.
 //
 // Scrutinees with unknown value sets are never flagged: the checker only
 // reasons about values it can prove statically (classify labels, all-literal
@@ -83,6 +85,8 @@ struct Index {
     type_fields: HashMap<String, HashMap<String, ForgeType>>,
     /// Declared `gives` by task/pure/flow name.
     gives: HashMap<String, Vec<ForgeType>>,
+    /// Declared parameters by task/pure/flow name.
+    call_params: HashMap<String, Vec<Spanned<Param>>>,
     /// Pure/task names whose every `give` is a Text literal → those literals.
     literal_gives: HashMap<String, Vec<String>>,
     /// The file is one source of a multi-file project (it imports a package or
@@ -139,6 +143,7 @@ impl Index {
             types: BUILTIN_TYPES.iter().map(|s| s.to_string()).collect(),
             type_fields: HashMap::new(),
             gives: HashMap::new(),
+            call_params: HashMap::new(),
             literal_gives: HashMap::new(),
             composed: program.boundary.is_some()
                 || program
@@ -170,6 +175,9 @@ impl Index {
             match &item.node {
                 TopLevel::Task(d) => {
                     index.callable.insert(d.name.node.clone());
+                    index
+                        .call_params
+                        .insert(d.name.node.clone(), d.needs.clone());
                     collect_output_variants(&d.gives, &mut index.variants);
                     if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
@@ -180,6 +188,9 @@ impl Index {
                 }
                 TopLevel::Pure(d) => {
                     index.callable.insert(d.name.node.clone());
+                    index
+                        .call_params
+                        .insert(d.name.node.clone(), d.needs.clone());
                     collect_output_variants(&d.gives, &mut index.variants);
                     if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
@@ -190,6 +201,9 @@ impl Index {
                 }
                 TopLevel::Flow(d) => {
                     index.callable.insert(d.name.node.clone());
+                    index
+                        .call_params
+                        .insert(d.name.node.clone(), d.needs.clone());
                     collect_output_variants(&d.gives, &mut index.variants);
                     if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
@@ -731,6 +745,73 @@ pub fn check_conditions(program: &Program, file: &str) -> Vec<Diagnostic> {
 }
 
 impl Index {
+    /// E175/E176 — a task, pure or flow call whose arguments do not fit the
+    /// callee's declared parameters. Unknown argument types are accepted.
+    fn check_call_args(
+        &self,
+        callee: &Spanned<String>,
+        params: &[Spanned<Param>],
+        args: &[Spanned<CallArg>],
+        call_span: Span,
+        ctx: &mut Ctx,
+    ) {
+        let name = &callee.node;
+        let order = match bind_call_args(name, params, args, call_span) {
+            Ok(order) => order,
+            Err(errors) => {
+                for error in errors {
+                    ctx.diagnostics.push(
+                        Diagnostic::error(
+                            "E175",
+                            ctx.file,
+                            error.message,
+                            error.span.start..error.span.end,
+                            "call arguments do not match the parameters",
+                        )
+                        .with_help(format!(
+                            "pass one argument for each parameter of `{name}`, positionally in order or by label"
+                        )),
+                    );
+                }
+                return;
+            }
+        };
+        for (param, arg_index) in params.iter().zip(order) {
+            let param_ty = forge_type_of(&param.node.type_name.node);
+            if contains_removed_type(&param.node.type_name.node)
+                || type_is_unknown(&param_ty, &self.types)
+            {
+                continue;
+            }
+            let arg = &args[arg_index];
+            let Some(Inferred {
+                ty: actual,
+                e171: true,
+            }) = infer_type(&arg.node.value, ctx, self)
+            else {
+                continue;
+            };
+            if same_ignoring_size(&actual, &param_ty) {
+                continue;
+            }
+            let parameter = &param.node.name;
+            ctx.diagnostics.push(
+                Diagnostic::error(
+                    "E176",
+                    ctx.file,
+                    format!(
+                        "call to `{name}`: argument for parameter `{parameter}` has type `{actual}`, expected `{param_ty}`"
+                    ),
+                    arg.node.value.span.start..arg.node.value.span.end,
+                    "argument type does not match the parameter's declared type",
+                )
+                .with_help(format!(
+                    "pass a `{param_ty}` for parameter `{parameter}` or change its declared type"
+                )),
+            );
+        }
+    }
+
     /// E174 — a pool call with a literal event name and a wrong argument count
     /// for its agent worker's positional names: the declared event's fields in
     /// declaration order, otherwise the handler's parameters.
@@ -1316,6 +1397,8 @@ impl Index {
                         ctx.file,
                         ctx.diagnostics,
                     );
+                } else if let Some(params) = self.call_params.get(&c.name.node) {
+                    self.check_call_args(&c.name, params, &c.args, expr.span, ctx);
                 }
             }
             Expr::Constructor(c) => {
@@ -2760,7 +2843,7 @@ type Rec
 fn main
   say t()
   say p("x")
-  say f("x")
+  say f()
   say Rec("id")
   say winning_lines([1, 2, 3])
 "#;
