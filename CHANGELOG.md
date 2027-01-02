@@ -743,7 +743,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure. A command keeps the working directory the caller
   gave it: FORGE never resolves or rewrites it for the spawn, resolves a
   canonical directory only for a reservation while some worktree is active,
-  and lets the spawn report a directory it cannot use (including `in ""`).
+  and then refuses a directory it cannot resolve; otherwise the spawn reports
+  it (including `in ""`).
   Foreground commands, flow stages, pool workers, skills, background commands
   and sessions are covered. `retire "name"` asks the target first — it looks
   the instance up by alias only (a spawned agent binds an alias only when `as`
